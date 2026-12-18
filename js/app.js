@@ -526,6 +526,24 @@
     if (Math.max(g.vb.w, g.vb.h) * sc > maxSide) sc = maxSide / Math.max(g.vb.w, g.vb.h);
     return sc;
   }
+  // Physical resolution (pixels per inch) of a canvas rendered at scale sc.
+  const dpiFor = sc => sc * geo().pxPerIn;
+
+  // PNG has no size in inches unless it carries a pHYs chunk; without it apps assume 72 dpi.
+  const CRC_T = (() => { const t = new Uint32Array(256); for (let n = 0; n < 256; n++) { let c = n; for (let k = 0; k < 8; k++) c = c & 1 ? 0xedb88320 ^ (c >>> 1) : c >>> 1; t[n] = c >>> 0; } return t; })();
+  const crc32 = bytes => { let c = 0xffffffff; for (const b of bytes) c = CRC_T[(c ^ b) & 0xff] ^ (c >>> 8); return (c ^ 0xffffffff) >>> 0; };
+  async function pngWithDpi(blob, dpi) {
+    const src = new Uint8Array(await blob.arrayBuffer());
+    const ppm = Math.round(dpi / 0.0254);
+    const chunk = new Uint8Array(21), dv = new DataView(chunk.buffer);
+    dv.setUint32(0, 9); chunk.set([0x70, 0x48, 0x59, 0x73], 4); // 'pHYs'
+    dv.setUint32(8, ppm); dv.setUint32(12, ppm); chunk[16] = 1; // unit: metre
+    dv.setUint32(17, crc32(chunk.subarray(4, 17)));
+    const at = 8 + 25; // after signature + IHDR
+    const out = new Uint8Array(src.length + chunk.length);
+    out.set(src.subarray(0, at)); out.set(chunk, at); out.set(src.subarray(at), at + chunk.length);
+    return new Blob([out], { type: 'image/png' });
+  }
   const fname = ext => (S.patch.name || 'patch').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') + '.' + ext;
 
   async function shareOrDownload(blob, filename) {
@@ -542,9 +560,10 @@
 
   $('#pngBtn').addEventListener('click', async () => {
     busy(true, 'Making PNG…'); await nextFrame();
-    const { cv, ctx, g } = canvasFor(0, printScale());
+    const sc = printScale();
+    const { cv, ctx, g } = canvasFor(0, sc);
     paint(ctx, g, { dark: set().style === 'dark' });
-    const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+    const blob = await pngWithDpi(await new Promise(r => cv.toBlob(r, 'image/png')), dpiFor(sc));
     busy(false);
     shareOrDownload(blob, fname('png'));
   });
@@ -574,7 +593,10 @@
       }));
       children.push({ name: 'Outline', canvas: mk({ fills: false, lines: true, dark, bg: false }) });
       const comp = mk({ dark });
-      const buf = window.agPsd.writePsd({ width: comp.width, height: comp.height, canvas: comp, children });
+      const dpi = dpiFor(sc);
+      const resolutionInfo = { horizontalResolution: dpi, horizontalResolutionUnit: 'PPI', widthUnit: 'Inches',
+        verticalResolution: dpi, verticalResolutionUnit: 'PPI', heightUnit: 'Inches' };
+      const buf = window.agPsd.writePsd({ width: comp.width, height: comp.height, canvas: comp, children, imageResources: { resolutionInfo } });
       busy(false);
       await shareOrDownload(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), fname('psd'));
       toast('Tip: in the share sheet choose Procreate, or “Save to Files”.');
