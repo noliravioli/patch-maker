@@ -277,7 +277,10 @@
       const d = dLab(A.s[0] / A.n, A.s[1] / A.n, A.s[2] / A.n, B.s[0] / B.n, B.s[1] / B.n, B.s[2] / B.n);
       const g = e.g / e.c;
       const small = Math.min(1, Math.sqrt(Math.min(A.n, B.n) / minArea)); // crumbs merge first
-      return (d + 1) * Math.pow(g + 1, 1.5) * small; // edge sharpness weighs most
+      // lighting changes lightness, rarely hue: a real hue change (grass vs dirt) is kept
+      const dab = Math.hypot(A.s[1] / A.n - B.s[1] / B.n, A.s[2] / A.n - B.s[2] / B.n);
+      const hue = 1 + Math.max(0, dab - 12) / 6;
+      return (d + 1) * Math.pow(g + 1, 1.5) * hue * small; // edge sharpness weighs most
     };
     const heap = new Heap();
     for (let a = 0; a < n; a++) R[a].adj.forEach((_, b) => { if (a < b) heap.push([cost(a, b), a, b, 0, 0]); });
@@ -290,7 +293,7 @@
       const mn = Math.min(A.n, B.n);
       // stop once only real outlines remain; a small piece with a very sharp outline
       // (a pin, a button, a logo) counts as important and is kept too
-      if (alive <= target && c > cut && (mn >= minArea || (c > cut * 6 && mn >= minArea / 6))) break;
+      if (alive <= target && c > cut && (mn >= minArea || (c > cut * 6 && mn >= minArea / 3))) break;
       // fold b into a
       A.s[0] += B.s[0]; A.s[1] += B.s[1]; A.s[2] += B.s[2]; A.n += B.n;
       B.alive = false; parent[b] = a; alive--;
@@ -331,7 +334,9 @@
   function paletteFromRegions(regs, k) {
     k = Math.max(1, Math.min(k, regs.length));
     const rand = rng(1234);
-    const d2 = (x, c) => (WL * (x[0] - c[0])) ** 2 + (x[1] - c[1]) ** 2 + (x[2] - c[2]) ** 2;
+    // full Lab here: lighting was already forgiven when regions were merged, so the
+    // palette should match what the eye sees (dark navy and light blue are different fabrics)
+    const d2 = (x, c) => (x[0] - c[0]) ** 2 + (x[1] - c[1]) ** 2 + (x[2] - c[2]) ** 2;
     const centers = [regs.reduce((a, b) => (b.n > a.n ? b : a)).lab.slice()];
     while (centers.length < k) {
       const ds = regs.map(g => Math.min(...centers.map(c => d2(g.lab, c))) * g.n);
@@ -370,9 +375,20 @@
     const assign = regs.map(g => nearest(g.lab));
     const used = [...new Set(assign)].sort((a, b) => centers[a][0] - centers[b][0]);
     const remap = new Map(used.map((c, i) => [c, i]));
-    const acc = used.map(() => [0, 0, 0, 0]);
-    regs.forEach((g, i) => { const a = acc[remap.get(assign[i])]; a[0] += g.rgb[0] * g.n; a[1] += g.rgb[1] * g.n; a[2] += g.rgb[2] * g.n; a[3] += g.n; });
-    return { regionTo: new Map(regs.map((g, i) => [g.r, remap.get(assign[i])])), colors: acc.map(a => toHex(a[0] / a[3], a[1] / a[3], a[2] / a[3])) };
+    // Each fabric colour is a real colour from the photo: the region colour that best
+    // represents its group (area-weighted medoid). Averaging mixes hues into mud.
+    const groups = used.map(() => []);
+    regs.forEach((g, i) => groups[remap.get(assign[i])].push(g));
+    const colors = groups.map(gs => {
+      let best = gs[0], bs = Infinity;
+      for (const a of gs) {
+        let sum = 0;
+        for (const b of gs) sum += b.n * Math.sqrt(d2(a.lab, b.lab));
+        if (sum < bs) { bs = sum; best = a; }
+      }
+      return toHex(best.rgb[0], best.rgb[1], best.rgb[2]);
+    });
+    return { regionTo: new Map(regs.map((g, i) => [g.r, remap.get(assign[i])])), colors };
   }
 
   function segment(px, w, h, k, cfg) {
@@ -405,9 +421,10 @@
     const text = new Int16Array(N).fill(-1);
     if (!fgN) return { text, colors };
     const mean = gauss(new Float32Array(L), w, h, Math.max(3, Math.min(w, h) * 0.012));
-    const HI = 16, LO = 8, maxArea = fgN * 0.015;
+    const Ls = gauss(new Float32Array(L), w, h, 1.2); // sensor noise out, fur/grass texture stays
+    const HI = 16, LO = 8, maxArea = fgN * 0.015, minPx = Math.max(8, fgN * 0.00008);
     const palLab = colors.map(hexToLab), out = colors.slice(), extra = [];
-    const seen = new Uint8Array(N), stack = new Int32Array(N);
+    const seen = new Uint8Array(N), stack = new Int32Array(N), cands = [];
     for (const sign of [1, -1]) {
       const strong = i => data[i * 4 + 3] >= 128 && sign * (L[i] - mean[i]) > HI;
       const weak = i => data[i * 4 + 3] >= 128 && sign * (L[i] - mean[i]) > LO;
@@ -424,7 +441,7 @@
           if (y > 0 && !seen[p - w] && weak(p - w)) { seen[p - w] = 1; stack[sp++] = p - w; }
           if (y < h - 1 && !seen[p + w] && weak(p + w)) { seen[p + w] = 1; stack[sp++] = p + w; }
         }
-        if (px.length < 5 || px.length > maxArea) continue;
+        if (px.length < minPx || px.length > maxArea) continue;
         // its colour, from the strongest pixels
         const c = [0, 0, 0]; let n = 0;
         for (const p of px) if (strong(p)) { c[0] += data[p * 4]; c[1] += data[p * 4 + 1]; c[2] += data[p * 4 + 2]; n++; }
@@ -432,14 +449,14 @@
         // what it sits on = the regions just outside it (segmentation may have half-caught
         // the letter itself, so its own pixels can't be trusted for this)
         const own = new Set(px), votes = new Map();
-        const ring = [];
+        const ring = [], ringL = [];
         for (const p of px) {
           const x = p % w, y = (p - x) / w;
-          for (const [dx, dy] of [[3, 0], [-3, 0], [0, 3], [0, -3]]) {
+          for (const [dx, dy] of [[4, 0], [-4, 0], [0, 4], [0, -4]]) {
             const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
             const q = yy * w + xx; if (own.has(q) || weak(q)) continue;
             const l = labels[q]; if (l < 0) continue;
-            ring.push(l); votes.set(l, (votes.get(l) || 0) + 1);
+            ring.push(l); ringL.push(Ls[q]); votes.set(l, (votes.get(l) || 0) + 1);
           }
         }
         let under = -1, uc = 0; votes.forEach((v, l) => { if (v > uc) { uc = v; under = l; } });
@@ -454,6 +471,55 @@
           const q = palLab[l]; if (Math.hypot(cl[0] - q[0], cl[1] - q[1], cl[2] - q[2]) < 18) near++;
         }
         if (near > ring.length * 0.4) continue;
+        // text is printed on something flat; specks in fur, grass or foliage sit on texture
+        // (robust spread: median absolute deviation, so a neighbouring letter doesn't count)
+        const sortedL = ringL.slice().sort((a, b) => a - b), med = sortedL[sortedL.length >> 1] || 0;
+        const dev = ringL.map(v => Math.abs(v - med)).sort((a, b) => a - b);
+        const spread = 1.48 * (dev[dev.length >> 1] || 0);
+        if (spread > 15) continue;
+        let x0 = w, x1 = 0, y0 = h, y1 = 0;
+        for (const p of px) { const x = p % w, y = (p - x) / w; if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
+        const size = Math.max(x1 - x0, y1 - y0) + 1;
+        // Stroke width (the idea behind the Stroke Width Transform text detector): letters
+        // are drawn with thin, even strokes; specks of fur, gravel or leaves are blobs.
+        const bw = x1 - x0 + 3, bh = y1 - y0 + 3, D = new Float32Array(bw * bh);
+        for (const p of px) { const x = p % w, y = (p - x) / w; D[(y - y0 + 1) * bw + x - x0 + 1] = 1e6; }
+        for (let y = 1; y < bh - 1; y++) for (let x = 1; x < bw - 1; x++) { const i = y * bw + x; if (D[i]) D[i] = Math.min(D[i], D[i - 1] + 1, D[i - bw] + 1); }
+        let maxD = 0;
+        for (let y = bh - 2; y > 0; y--) for (let x = bw - 2; x > 0; x--) { const i = y * bw + x; if (D[i]) { D[i] = Math.min(D[i], D[i + 1] + 1, D[i + bw] + 1); if (D[i] > maxD) maxD = D[i]; } }
+        const stroke = 2 * maxD - 1;
+        // letters have at most 2 holes (B, 8); lattices, mesh and foliage have many
+        let holes = 0;
+        { const H = new Uint8Array(bw * bh), st = [];
+          const fill = (i0) => { st.push(i0); H[i0] = 1; while (st.length) { const i = st.pop(), x = i % bw, y = (i - x) / bw;
+            for (const j of [x > 0 ? i - 1 : -1, x < bw - 1 ? i + 1 : -1, y > 0 ? i - bw : -1, y < bh - 1 ? i + bw : -1])
+              if (j >= 0 && !H[j] && !D[j]) { H[j] = 1; st.push(j); } } };
+          fill(0);
+          for (let i = 0; i < bw * bh && holes <= 2; i++) if (!H[i] && !D[i]) { holes++; fill(i); } }
+        if (holes > 2) continue;
+        if (px.length < fgN * 0.002 && stroke / size > 0.45) continue;
+        cands.push({ px, own, under, cl, rgb, weak, size, flat: spread, cx: (x0 + x1) / 2, cy: (y0 + y1) / 2 });
+      }
+    }
+    // Keep only text lines (at most 24 marks, flattest background first): a mark needs 2+ same-coloured, similar-sized neighbours sitting
+    // on the same line, close together (a word), or must be clearly sizeable on its own.
+    // Scattered specks in fur, grass or fruit skin rarely line up like that.
+    const keep = cands.filter(c => {
+      if (c.px.length >= fgN * 0.002) return true;
+      let mates = 0;
+      for (const o of cands) {
+        if (o === c) continue;
+        const r = o.size / c.size; if (r < 0.6 || r > 1.6) continue;
+        const m = Math.max(c.size, o.size);
+        if (Math.abs(o.cy - c.cy) > 0.4 * m || Math.abs(o.cx - c.cx) > 2.5 * m) continue;
+        if (Math.hypot(o.cl[0] - c.cl[0], o.cl[1] - c.cl[1], o.cl[2] - c.cl[2]) > 18) continue;
+        if (++mates >= 2) return true;
+      }
+      return false;
+    });
+    keep.sort((a, b) => a.flat - b.flat);
+    if (keep.length > 24) keep.length = 24;
+    for (const { px, own, under, cl, rgb, weak } of keep) {
         // reuse a palette colour when close, otherwise add one (at most 3 extra)
         let best = -1, bd = 18;
         palLab.forEach((q, i) => { const d = Math.hypot(cl[0] - q[0], cl[1] - q[1], cl[2] - q[2]); if (d < bd && i !== under) { bd = d; best = i; } });
@@ -468,7 +534,7 @@
           const pl = rgbToLab(data[p * 4], data[p * 4 + 1], data[p * 4 + 2]), q = palLab[l];
           return Math.hypot(pl[0] - q[0], pl[1] - q[1], pl[2] - q[2]) >= Math.hypot(pl[0] - cl[0], pl[1] - cl[1], pl[2] - cl[2]);
         });
-        const keepSeg = new Set(px.filter(p => !mine.includes(p)));
+        const mineSet = new Set(mine), keepSeg = new Set(px.filter(p => !mineSet.has(p)));
         for (const p of px) {
           if (keepSeg.has(p)) continue;
           const x = p % w, y = (p - x) / w;
@@ -479,7 +545,6 @@
           }
         }
         for (const p of mine) text[p] = best;
-      }
     }
     return { text, colors: out };
   }
@@ -728,9 +793,9 @@
     // r: Kuwahara radius, min: smallest piece (share of patch area),
     // shape: label-smoothing sigma (px), line: outline-smoothing sigma (px)
     // sp: superpixels, objects: most shapes kept before colouring, cut: merge cost that counts as a real outline
-    1: { r: 5, min: 0.008, shape: 3.2, line: 2.2, sp: 300, objects: 8, cut: 400 }, 2: { r: 4, min: 0.004, shape: 2.6, line: 1.8, sp: 500, objects: 14, cut: 280 },
-    3: { r: 3, min: 0.002, shape: 2.0, line: 1.5, sp: 800, objects: 24, cut: 200 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1, sp: 1200, objects: 40, cut: 140 },
-    5: { r: 1, min: 0.0004, shape: 1.0, line: 0.8, sp: 1800, objects: 64, cut: 100 }
+    1: { r: 5, min: 0.008, shape: 3.2, line: 2.2, sp: 300, objects: 8, cut: 400, pieces: 8 }, 2: { r: 4, min: 0.004, shape: 2.6, line: 1.8, sp: 500, objects: 14, cut: 280, pieces: 14 },
+    3: { r: 3, min: 0.003, shape: 2.0, line: 1.5, sp: 800, objects: 24, cut: 200, pieces: 22 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1, sp: 1200, objects: 40, cut: 140, pieces: 35 },
+    5: { r: 1, min: 0.0004, shape: 1.0, line: 0.8, sp: 1800, objects: 64, cut: 100, pieces: 55 }
   };
 
   const SIMILAR_DE = 12; // Lab ΔE below which two block colours count as 'shading of one area'
@@ -762,11 +827,11 @@
     const minArea = Math.max(6, Math.round(fgCount * cfg.min));
     const labC = A.baseColors.map(hexToLab);
     // Small pieces that clearly stand out (ΔE > 30 from what would swallow them) are
-    // important details, not noise: keep them down to a sixth of the usual minimum.
+    // important details, not noise: keep them down to a third of the usual minimum.
     const important = (l, into, area) => {
-      if (into < 0 || area < minArea / 6) return false;
+      if (into < 0 || area < minArea / 3) return false;
       const p = labC[l], q = labC[into];
-      return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) > 30;
+      return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) > 35;
     };
     mergeSmall(lab, w, h, minArea, important);
     // user erasing: tap points -> remove that connected piece
@@ -801,6 +866,13 @@
     // round off stair-steps and slivers everywhere, then re-absorb any crumbs that created
     lab = smoothLabels(lab, w, h, k, cfg.shape);
     mergeSmall(lab, w, h, minArea, important);
+    // Piece budget: a patch someone can actually cut and sew. Fold the smallest pieces
+    // into their neighbours until the count fits the detail level (text is extra).
+    for (let pass = 0; pass < 4; pass++) {
+      const areas = components(lab, w, h).list.filter(c => c.label >= 0).map(c => c.area).sort((a, b) => a - b);
+      if (areas.length <= cfg.pieces) break;
+      mergeSmall(lab, w, h, areas[areas.length - cfg.pieces - 1] + 1);
+    }
     // stamp text back on top of whatever survived cleanup (never onto erased/background)
     const hasText = new Set();
     if (T) for (let i = 0; i < lab.length; i++) {
