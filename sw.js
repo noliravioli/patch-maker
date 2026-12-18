@@ -1,5 +1,5 @@
 /* Offline cache. Bump VERSION when files change. */
-const VERSION = 'pm-v7';
+const VERSION = 'pm-v8';
 const CORE = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/pipeline.js',
   'vendor/d3-array.min.js', 'vendor/d3-contour.min.js', 'vendor/ag-psd.min.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];

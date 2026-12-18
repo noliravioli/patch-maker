@@ -118,7 +118,8 @@
     return { comp, list };
   }
 
-  function mergeSmall(lab, w, h, minArea) {
+  // keep(label, into, area): optional veto that lets a small but important piece live
+  function mergeSmall(lab, w, h, minArea, keep) {
     for (let pass = 0; pass < 5; pass++) {
       const { comp, list } = components(lab, w, h);
       const small = new Uint8Array(list.length);
@@ -141,6 +142,8 @@
       votes.forEach((m, c) => {
         let best = null, bc = -1;
         m.forEach((cnt, L) => { const score = cnt * (L >= 0 ? 1.0001 : 1); if (score > bc) { bc = score; best = L; } });
+        const info = list[c];
+        if (keep && info.label >= 0 && best !== null && keep(info.label, best, info.area)) return;
         newLabel.set(c, best);
       });
       for (let p = 0; p < N; p++) { const c = comp[p]; if (small[c] && newLabel.has(c)) lab[p] = newLabel.get(c); }
@@ -284,7 +287,10 @@
       const [c, a, b, va, vb] = heap.pop();
       const A = R[a], B = R[b];
       if (!A.alive || !B.alive || A.v !== va || B.v !== vb) continue;
-      if (alive <= target && c > cut && Math.min(A.n, B.n) >= minArea) break;
+      const mn = Math.min(A.n, B.n);
+      // stop once only real outlines remain; a small piece with a very sharp outline
+      // (a pin, a button, a logo) counts as important and is kept too
+      if (alive <= target && c > cut && (mn >= minArea || (c > cut * 6 && mn >= minArea / 6))) break;
       // fold b into a
       A.s[0] += B.s[0]; A.s[1] += B.s[1]; A.s[2] += B.s[2]; A.n += B.n;
       B.alive = false; parent[b] = a; alive--;
@@ -353,6 +359,14 @@
       centers[bi] = centers[bi].map((v, c) => (v * wt[bi] + centers[bj][c] * wt[bj]) / t);
       wt[bi] = t; centers.splice(bj, 1); wt.splice(bj, 1);
     }
+    // a small piece in a colour nothing else has (a gold pin, a red logo) gets its own
+    // colour instead of being painted like its big neighbour (at most 2 extra)
+    for (let extra = 0; extra < 2; extra++) {
+      let far = null, fd = 25 * 25;
+      for (const g of regs) { const c = centers[nearest(g.lab)], d = d2(g.lab, c); if (d > fd) { fd = d; far = g; } }
+      if (!far) break;
+      centers.push(far.lab.slice());
+    }
     const assign = regs.map(g => nearest(g.lab));
     const used = [...new Set(assign)].sort((a, b) => centers[a][0] - centers[b][0]);
     const remap = new Map(used.map((c, i) => [c, i]));
@@ -373,6 +387,101 @@
     const { regionTo, colors } = paletteFromRegions(regionColors(merged, px, lab, N), k);
     for (let p = 0; p < N; p++) if (merged[p] >= 0) labels[p] = regionTo.get(merged[p]);
     return { labels, colors };
+  }
+
+  // ---------- 3c. text & fine detail ----------
+  // Lettering, logos, numerals and hour markers are small but high-contrast, and the
+  // smoothing + region merging above would wipe them out. Find them on the raw photo
+  // with a local (adaptive) threshold, the same idea OCR uses to binarize text
+  // (Sauvola / Niblack), keep only small stroke-sized pieces that stand out from the
+  // region they sit on, and give each piece its own colour.
+  function detectText(data, w, h, labels, colors) {
+    const N = w * h, L = new Float32Array(N);
+    let fgN = 0;
+    for (let i = 0; i < N; i++) {
+      if (data[i * 4 + 3] < 128) continue;
+      fgN++; L[i] = rgbToLab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2])[0];
+    }
+    const text = new Int16Array(N).fill(-1);
+    if (!fgN) return { text, colors };
+    const mean = gauss(new Float32Array(L), w, h, Math.max(3, Math.min(w, h) * 0.012));
+    const HI = 16, LO = 8, maxArea = fgN * 0.015;
+    const palLab = colors.map(hexToLab), out = colors.slice(), extra = [];
+    const seen = new Uint8Array(N), stack = new Int32Array(N);
+    for (const sign of [1, -1]) {
+      const strong = i => data[i * 4 + 3] >= 128 && sign * (L[i] - mean[i]) > HI;
+      const weak = i => data[i * 4 + 3] >= 128 && sign * (L[i] - mean[i]) > LO;
+      seen.fill(0);
+      for (let s = 0; s < N; s++) {
+        if (seen[s] || !strong(s)) continue;
+        // grow from a strong pixel through weak ones (hysteresis keeps whole strokes)
+        let sp = 0; const px = []; stack[sp++] = s; seen[s] = 1;
+        while (sp) {
+          const p = stack[--sp]; px.push(p);
+          const x = p % w, y = (p - x) / w;
+          if (x > 0 && !seen[p - 1] && weak(p - 1)) { seen[p - 1] = 1; stack[sp++] = p - 1; }
+          if (x < w - 1 && !seen[p + 1] && weak(p + 1)) { seen[p + 1] = 1; stack[sp++] = p + 1; }
+          if (y > 0 && !seen[p - w] && weak(p - w)) { seen[p - w] = 1; stack[sp++] = p - w; }
+          if (y < h - 1 && !seen[p + w] && weak(p + w)) { seen[p + w] = 1; stack[sp++] = p + w; }
+        }
+        if (px.length < 5 || px.length > maxArea) continue;
+        // its colour, from the strongest pixels
+        const c = [0, 0, 0]; let n = 0;
+        for (const p of px) if (strong(p)) { c[0] += data[p * 4]; c[1] += data[p * 4 + 1]; c[2] += data[p * 4 + 2]; n++; }
+        const rgb = c.map(v => v / n), cl = rgbToLab(Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2]));
+        // what it sits on = the regions just outside it (segmentation may have half-caught
+        // the letter itself, so its own pixels can't be trusted for this)
+        const own = new Set(px), votes = new Map();
+        const ring = [];
+        for (const p of px) {
+          const x = p % w, y = (p - x) / w;
+          for (const [dx, dy] of [[3, 0], [-3, 0], [0, 3], [0, -3]]) {
+            const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            const q = yy * w + xx; if (own.has(q) || weak(q)) continue;
+            const l = labels[q]; if (l < 0) continue;
+            ring.push(l); votes.set(l, (votes.get(l) || 0) + 1);
+          }
+        }
+        let under = -1, uc = 0; votes.forEach((v, l) => { if (v > uc) { uc = v; under = l; } });
+        if (under < 0) continue;
+        const ul = palLab[under];
+        // must differ from what it sits on, else it's just the dark side of an outline
+        if (Math.hypot(cl[0] - ul[0], cl[1] - ul[1], cl[2] - ul[2]) < 18) continue;
+        // ...or the bright/dark rim of a neighbouring region (e.g. the edge of a watch case)
+        let near = 0;
+        for (const l of ring) {
+          if (l === under) continue;
+          const q = palLab[l]; if (Math.hypot(cl[0] - q[0], cl[1] - q[1], cl[2] - q[2]) < 18) near++;
+        }
+        if (near > ring.length * 0.4) continue;
+        // reuse a palette colour when close, otherwise add one (at most 3 extra)
+        let best = -1, bd = 18;
+        palLab.forEach((q, i) => { const d = Math.hypot(cl[0] - q[0], cl[1] - q[1], cl[2] - q[2]); if (d < bd && i !== under) { bd = d; best = i; } });
+        if (best < 0) {
+          if (extra.length >= 3) continue;
+          best = out.length; out.push(toHex(rgb[0], rgb[1], rgb[2])); palLab.push(cl); extra.push(best);
+        }
+        // tidy the background around it: blobs where segmentation half-caught the letter
+        // go back to the colour it sits on, so only the clean letter shape remains
+        const mine = px.filter(p => {
+          const l = labels[p]; if (l < 0 || l === under || l === best) return true;
+          const pl = rgbToLab(data[p * 4], data[p * 4 + 1], data[p * 4 + 2]), q = palLab[l];
+          return Math.hypot(pl[0] - q[0], pl[1] - q[1], pl[2] - q[2]) >= Math.hypot(pl[0] - cl[0], pl[1] - cl[1], pl[2] - cl[2]);
+        });
+        const keepSeg = new Set(px.filter(p => !mine.includes(p)));
+        for (const p of px) {
+          if (keepSeg.has(p)) continue;
+          const x = p % w, y = (p - x) / w;
+          for (let dy = -2; dy <= 2; dy++) for (let dx = -2; dx <= 2; dx++) {
+            const xx = x + dx, yy = y + dy; if (xx < 0 || yy < 0 || xx >= w || yy >= h) continue;
+            const q = yy * w + xx;
+            if (labels[q] >= 0 && labels[q] !== under && !keepSeg.has(q) && (own.has(q) || !weak(q))) labels[q] = under;
+          }
+        }
+        for (const p of mine) text[p] = best;
+      }
+    }
+    return { text, colors: out };
   }
 
   // ---------- 4. masks & vectorizing ----------
@@ -559,7 +668,7 @@
         let area = 0;
         for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; area += p[0] * q[1] - q[0] * p[1]; }
         if (Math.abs(area / 2) < minRing) continue;
-        pts = smoothRing(resample(pts, 0.5), sigma * 2);
+        pts = smoothRing(resample(pts, 0.5), Math.min(sigma * 2, 0.35 * Math.sqrt(Math.abs(area / 2))));
         // simplify as two open halves split at the point farthest from the start
         let far = 0, fd = -1;
         for (let i = 1; i < pts.length; i++) { const dd = (pts[i][0] - pts[0][0]) ** 2 + (pts[i][1] - pts[0][1]) ** 2; if (dd > fd) { fd = dd; far = i; } }
@@ -633,7 +742,8 @@
     let px = kuwahara(data, w, h, cfg.r);
     if (cfg.r >= 3) px = kuwahara(px, w, h, Math.max(1, cfg.r - 1));
     const q = segment(px, w, h, k, cfg);
-    return { w, h, k: q.colors.length, labels: q.labels, baseColors: q.colors };
+    const t = detectText(data, w, h, q.labels, q.colors);
+    return { w, h, k: t.colors.length, labels: q.labels, baseColors: t.colors, text: t.text };
   }
 
   // Stage B (fast): merges, cleanup, erasing, layers + geometry
@@ -650,20 +760,38 @@
     lab = modeFilter(lab, w, h, k);
     let fgCount = 0; for (let i = 0; i < lab.length; i++) if (lab[i] >= 0) fgCount++;
     const minArea = Math.max(6, Math.round(fgCount * cfg.min));
-    mergeSmall(lab, w, h, minArea);
+    const labC = A.baseColors.map(hexToLab);
+    // Small pieces that clearly stand out (ΔE > 30 from what would swallow them) are
+    // important details, not noise: keep them down to a sixth of the usual minimum.
+    const important = (l, into, area) => {
+      if (into < 0 || area < minArea / 6) return false;
+      const p = labC[l], q = labC[into];
+      return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) > 30;
+    };
+    mergeSmall(lab, w, h, minArea, important);
     // user erasing: tap points -> remove that connected piece
+    // text pieces (letters, markers) as their own connected parts
+    const T = A.text && A.text.length === w * h ? A.text : null;
+    const tc = T ? components(T, w, h).comp : null, tOff = new Set();
     for (const pt of settings.erased || []) {
       const x = Math.round(pt[0] * (w - 1)), y = Math.round(pt[1] * (h - 1));
       if (x < 0 || y < 0 || x >= w || y >= h) continue;
+      if (T) { // a tap on (or right next to) a letter erases just that letter
+        let hit = -1;
+        for (let dy = -1; dy <= 1 && hit < 0; dy++) for (let dx = -1; dx <= 1; dx++) {
+          const xx = x + dx, yy = y + dy;
+          if (xx >= 0 && yy >= 0 && xx < w && yy < h && T[yy * w + xx] >= 0) { hit = tc[yy * w + xx]; break; }
+        }
+        if (hit >= 0 && !tOff.has(hit)) { tOff.add(hit); continue; }
+      }
       const { comp } = components(lab, w, h);
       const c = comp[y * w + x];
       if (lab[y * w + x] < 0) continue;
       for (let i = 0; i < lab.length; i++) if (comp[i] === c) lab[i] = -1;
     }
-    if ((settings.erased || []).length) mergeSmall(lab, w, h, minArea);
+    if ((settings.erased || []).length) mergeSmall(lab, w, h, minArea, important);
     // Borders between similar colours (shading bands) are where noise makes the
     // worst wobble, so straighten those hard; crisp, high-contrast edges are left alone.
-    const labC = A.baseColors.map(hexToLab);
     const similar = (a, b) => {
       if (a < 0 || b < 0) return false;
       const p = labC[a], q = labC[b];
@@ -672,7 +800,13 @@
     lab = smoothLabels(lab, w, h, k, Math.max(4, 0.02 * Math.max(w, h)) * Math.max(0.75, cfg.shape / 2), similar);
     // round off stair-steps and slivers everywhere, then re-absorb any crumbs that created
     lab = smoothLabels(lab, w, h, k, cfg.shape);
-    mergeSmall(lab, w, h, minArea);
+    mergeSmall(lab, w, h, minArea, important);
+    // stamp text back on top of whatever survived cleanup (never onto erased/background)
+    const hasText = new Set();
+    if (T) for (let i = 0; i < lab.length; i++) {
+      if (T[i] < 0 || lab[i] < 0 || tOff.has(tc[i])) continue;
+      lab[i] = find(T[i]); hasText.add(lab[i]);
+    }
 
     const { comp, list } = components(lab, w, h);
     // layers ordered by area (largest = bottom)
@@ -693,7 +827,8 @@
     const ring = { sigma: cfg.line, minRing: Math.max(6, minArea * 0.5) };
     const layers = order.map((L, idx) => ({
       label: L, index: idx, area: areas.get(L) / total,
-      path: fieldToPath(marginField(fields, l => l === L, N), w, h, ring)
+      // with text on top, every layer must keep letter-sized holes or it paints over them
+      path: fieldToPath(marginField(fields, l => l === L, N), w, h, hasText.size ? { sigma: cfg.line, minRing: 3 } : ring)
     }));
     const pts = labelPoints(comp, list, w, h);
     const numbers = [];

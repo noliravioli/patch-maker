@@ -601,7 +601,7 @@
   });
 
   // ---------- saving ----------
-  const packA = A => A && { w: A.w, h: A.h, k: A.k, labels: A.labels, baseColors: A.baseColors };
+  const packA = A => A && { w: A.w, h: A.h, k: A.k, labels: A.labels, baseColors: A.baseColors, text: A.text };
   let saveT;
   function save(now) {
     clearTimeout(saveT);
