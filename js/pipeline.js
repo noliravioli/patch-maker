@@ -560,5 +560,45 @@
     return { pieces: out, backing };
   }
 
-  global.PatchPipeline = { stageA, stageB, templates };
+  // ---------- offline background removal (fallback when the AI model is unavailable) ----------
+  // Flood-fills from the image border through pixels close to the border's colors.
+  // Works well for plain / even backgrounds. Returns the fraction removed, or 0 if it gave up.
+  function removeBackgroundSimple(imageData, tol) {
+    const { width: w, height: h, data } = imageData;
+    const N = w * h;
+    tol = tol || 14; // Lab distance
+    const lab = new Float32Array(N * 3);
+    for (let i = 0; i < N; i++) {
+      const L = rgbToLab(data[i * 4], data[i * 4 + 1], data[i * 4 + 2]);
+      lab[i * 3] = L[0]; lab[i * 3 + 1] = L[1]; lab[i * 3 + 2] = L[2];
+    }
+    const dist = (i, j) => {
+      const a = lab[i * 3] - lab[j * 3], b = lab[i * 3 + 1] - lab[j * 3 + 1], c = lab[i * 3 + 2] - lab[j * 3 + 2];
+      return Math.sqrt(a * a + b * b + c * c);
+    };
+    // Seeds: opaque border pixels. Each seed remembers its origin color so gradients are followed
+    // step by step (neighbor-to-neighbor) but cannot drift too far from where they started.
+    const bg = new Uint8Array(N), origin = new Int32Array(N).fill(-1);
+    const queue = new Int32Array(N); let qh = 0, qt = 0;
+    const seed = i => { if (!bg[i] && data[i * 4 + 3] >= 128) { bg[i] = 1; origin[i] = i; queue[qt++] = i; } };
+    for (let x = 0; x < w; x++) { seed(x); seed((h - 1) * w + x); }
+    for (let y = 0; y < h; y++) { seed(y * w); seed(y * w + w - 1); }
+    while (qh < qt) {
+      const i = queue[qh++], x = i % w, y = (i / w) | 0;
+      const nb = [x > 0 ? i - 1 : -1, x < w - 1 ? i + 1 : -1, y > 0 ? i - w : -1, y < h - 1 ? i + w : -1];
+      for (const j of nb) {
+        if (j < 0 || bg[j] || data[j * 4 + 3] < 128) continue;
+        if (dist(i, j) <= tol * 0.35 && dist(origin[i], j) <= tol * 2.5) { bg[j] = 1; origin[j] = origin[i]; queue[qt++] = j; }
+      }
+    }
+    let removed = 0;
+    for (let i = 0; i < N; i++) if (bg[i] || data[i * 4 + 3] < 128) removed++;
+    const frac = removed / N;
+    // Nothing found, or it ate (almost) everything: the background isn't plain enough.
+    if (frac < 0.03 || frac > 0.97) return 0;
+    for (let i = 0; i < N; i++) if (bg[i]) data[i * 4 + 3] = 0;
+    return frac;
+  }
+
+  global.PatchPipeline = { stageA, stageB, templates, removeBackgroundSimple };
 })(typeof self !== 'undefined' ? self : this);

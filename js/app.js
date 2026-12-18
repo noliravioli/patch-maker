@@ -25,10 +25,11 @@
     },
     store(mode) { return this.db.transaction('patches', mode).objectStore('patches'); },
     req(r) { return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
-    all() { return this.req(this.store('readonly').getAll()); },
-    get(id) { return this.req(this.store('readonly').get(id)); },
-    put(p) { return this.req(this.store('readwrite').put(p)); },
-    del(id) { return this.req(this.store('readwrite').delete(id)); }
+    // When storage is unavailable (e.g. private browsing) the app still works, it just can't keep patches.
+    all() { return this.db ? this.req(this.store('readonly').getAll()) : Promise.resolve([]); },
+    get(id) { return this.db ? this.req(this.store('readonly').get(id)) : Promise.resolve(null); },
+    put(p) { return this.db ? this.req(this.store('readwrite').put(p)) : Promise.resolve(); },
+    del(id) { return this.db ? this.req(this.store('readwrite').delete(id)) : Promise.resolve(); }
   };
   // Blobs are stored as {buf, type} for best iOS compatibility
   const pack = async b => b ? { buf: await b.arrayBuffer(), type: b.type } : null;
@@ -80,7 +81,10 @@
       return;
     }
     const card = e.target.closest('.card');
-    if (card) openPatch(await DB.get(card.dataset.id));
+    if (card) {
+      const p = await DB.get(card.dataset.id);
+      if (p) openPatch(p); else { toast('That patch is no longer saved'); renderHome(); }
+    }
   });
 
   $('#fileInput').addEventListener('change', async e => {
@@ -195,7 +199,11 @@
     syncControls();
     busy(true, 'Opening photo…');
     await nextFrame();
-    await loadWork();
+    try { await loadWork(); } catch (err) {
+      console.error(err); busy(false);
+      toast('Couldn’t open this patch’s photo'); show('home'); renderHome();
+      return;
+    }
     await compute(true);
     if (fresh) save(true);
   }
@@ -440,24 +448,85 @@
   $('#recrop').addEventListener('click', () => startCrop(S.patch.orig || S.patch.src, S.patch));
   $('#edBack').addEventListener('click', async () => { await save(true); show('home'); renderHome(); });
 
-  // AI background removal (downloads model once from CDN)
+  // Background removal: AI model (downloaded once from CDN, then cached by sw.js), with an
+  // on-device fallback when the model can't load (offline, blocked CDN, low memory, old browser).
+  const BG_LIB = 'https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm';
+  const BG_STALL_MS = 90000; // give up if the model stops making progress for this long
+  let bgRunning = false;
+
+  function aiRemoveBackground(src) {
+    return new Promise((resolve, reject) => {
+      let stallT;
+      const poke = () => { clearTimeout(stallT); stallT = setTimeout(() => reject(new Error('AI background remover timed out')), BG_STALL_MS); };
+      const done = f => v => { clearTimeout(stallT); f(v); };
+      poke();
+      (async () => {
+        if (typeof WebAssembly !== 'object') throw new Error('WebAssembly not supported');
+        const mod = await import(BG_LIB);
+        poke();
+        return mod.removeBackground(src, {
+          model: 'isnet_quint8', // ~44 MB: half the default model's download and memory (matters on iPhone)
+          output: { format: 'image/png' },
+          progress: (key, cur, tot) => {
+            poke();
+            if (key.startsWith('fetch:/models')) busy(true, `Downloading AI model… ${tot ? Math.round(cur / tot * 100) : 0}%`);
+            else if (key.startsWith('fetch:')) busy(true, 'Loading background remover…');
+            else if (key.startsWith('compute:')) busy(true, 'Removing background…');
+          }
+        });
+      })().then(done(resolve), done(reject));
+    });
+  }
+
+  async function simpleRemoveBackground(src) {
+    const img = await loadImage(src);
+    const cv = document.createElement('canvas');
+    cv.width = img.naturalWidth; cv.height = img.naturalHeight;
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0);
+    const id = ctx.getImageData(0, 0, cv.width, cv.height);
+    if (!PatchPipeline.removeBackgroundSimple(id)) return null;
+    ctx.putImageData(id, 0, 0);
+    return new Promise(res => cv.toBlob(res, 'image/png'));
+  }
+
+  async function applyNewSrc(blob) {
+    S.patch.orig = S.patch.orig || S.patch.src;
+    S.patch.src = blob;
+    set().erased = [];
+    await loadWork(); await compute(true); save();
+  }
+
   $('#aiBg').addEventListener('click', async () => {
+    if (bgRunning || !S.patch) return;
+    bgRunning = true;
+    const src = S.patch.src;
     busy(true, 'Loading background remover…');
     try {
-      const mod = await import('https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm');
-      const out = await mod.removeBackground(S.patch.src, {
-        output: { format: 'image/png' },
-        progress: (key, cur, tot) => { if (tot) busy(true, `Downloading model… ${Math.round(cur / tot * 100)}%`); }
-      });
-      busy(true, 'Removing background…');
-      S.patch.orig = S.patch.orig || S.patch.src;
-      S.patch.src = out;
-      set().erased = [];
-      await loadWork(); await compute(true); save();
-      toast('Background removed');
+      let out = null, aiErr = null;
+      try { out = await aiRemoveBackground(src); } catch (err) { aiErr = err; console.error('AI background removal failed:', err); }
+      if (S.patch.src !== src) { busy(false); return; } // photo changed meanwhile
+      if (out) {
+        await applyNewSrc(out);
+        toast('Background removed');
+        return;
+      }
+      busy(true, 'Removing background (quick mode)…');
+      await nextFrame();
+      out = await simpleRemoveBackground(src);
+      if (out) {
+        await applyNewSrc(out);
+        toast((navigator.onLine === false ? 'Offline: ' : 'AI unavailable: ') + 'used quick removal. Check edges, or use “Tap: Erase piece”.');
+      } else {
+        busy(false);
+        toast('Couldn’t remove the background' + (navigator.onLine === false ? ' (offline)' : '') + '. Try “Tap: Erase piece” instead.');
+      }
+      if (aiErr && !out) console.warn('Quick removal found no plain background either');
     } catch (err) {
       console.error(err); busy(false);
       toast('Background removal failed. Try “Tap: Erase piece” instead.');
+    } finally {
+      bgRunning = false;
     }
   });
   $('#restorePhoto').addEventListener('click', async () => {
@@ -475,10 +544,15 @@
       S.patch.updated = Date.now();
       try { S.patch.thumb = (await renderCanvas(240, {})).toDataURL('image/png'); } catch (e) { /* ignore */ }
       const p = S.patch;
-      await DB.put({
-        id: p.id, name: p.name, created: p.created, updated: p.updated, thumb: p.thumb,
-        settings: p.settings, src: await pack(p.src), orig: await pack(p.orig)
-      });
+      try {
+        await DB.put({
+          id: p.id, name: p.name, created: p.created, updated: p.updated, thumb: p.thumb,
+          settings: p.settings, src: await pack(p.src), orig: await pack(p.orig)
+        });
+      } catch (err) {
+        console.error('Save failed:', err);
+        toast(err && err.name === 'QuotaExceededError' ? 'Storage full: delete old patches to keep saving' : 'Couldn’t save this patch');
+      }
     };
     if (now) return run();
     saveT = setTimeout(run, 700);
