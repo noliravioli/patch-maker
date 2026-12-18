@@ -199,6 +199,7 @@
     if (!fresh) p = { ...p, src: null, orig: null, A: undefined };
     p.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULTS)), p.settings || {});
     S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1; S.work = null;
+    Z.s = 1; Z.cx = Z.cy = 0.5;
     $('#patchName').value = p.name;
     show('editor');
     switchTab(savedA ? 'colors' : 'shape');
@@ -318,6 +319,7 @@
     if (!S.B) return;
     const st = set();
     $('#stage').innerHTML = designSVG({ dark: st.style === 'dark', highlight: S.selected });
+    applyZoom();
     $('#stageWrap').classList.toggle('dark', st.style === 'dark');
     $('#styleToggle').textContent = st.style === 'dark' ? '◑ Light' : '◐ Dark';
     $('#undoErase').disabled = !st.erased.length;
@@ -363,6 +365,7 @@
     set().colors[inp.dataset.label] = inp.value;
     inp.parentElement.style.background = inp.value;
     $('#stage').innerHTML = designSVG({ dark: set().style === 'dark', highlight: S.selected });
+    applyZoom();
     save();
   });
   $('#colorList').addEventListener('change', e => {
@@ -387,12 +390,98 @@
   });
 
   // tap on design
+
+  // ---------- zoom & pan (preview only; exports are unaffected) ----------
+  // Zoom changes the preview SVG's viewBox, so tap-to-select keeps working via getScreenCTM.
+  const Z = { s: 1, cx: 0.5, cy: 0.5 }, ZMAX = 8;
+  let multiTouch = false;
+  const clamp = (v, a, b) => Math.max(a, Math.min(b, v));
+  const stageSvg = () => $('#stage svg');
+  function baseVB(svg) {
+    if (!svg.dataset.vb) svg.dataset.vb = svg.getAttribute('viewBox');
+    const [x, y, w, h] = svg.dataset.vb.split(/[\s,]+/).map(Number);
+    return { x, y, w, h };
+  }
+  function applyZoom() {
+    const svg = stageSvg(); if (!svg) return;
+    const b = baseVB(svg), half = 0.5 / Z.s;
+    Z.cx = clamp(Z.cx, half, 1 - half); Z.cy = clamp(Z.cy, half, 1 - half);
+    const w = b.w / Z.s, h = b.h / Z.s;
+    svg.setAttribute('viewBox', `${b.x + Z.cx * b.w - w / 2} ${b.y + Z.cy * b.h - h / 2} ${w} ${h}`);
+    $('#zoomReset').textContent = Math.round(Z.s * 100) + '%';
+    $('#zoomOut').disabled = Z.s <= 1; $('#zoomIn').disabled = Z.s >= ZMAX;
+    $('#stageWrap').classList.toggle('zoomed', Z.s > 1);
+  }
+  function resetZoom() { Z.s = 1; Z.cx = Z.cy = 0.5; applyZoom(); }
+  function toUser(svg, cx, cy) {
+    const pt = svg.createSVGPoint(); pt.x = cx; pt.y = cy;
+    return pt.matrixTransform(svg.getScreenCTM().inverse());
+  }
+  // Zoom by factor f, keeping the design point under (clientX, clientY) in place.
+  function zoomAt(clientX, clientY, f) {
+    const svg = stageSvg(); if (!svg) return;
+    const b = baseVB(svg), p = toUser(svg, clientX, clientY);
+    const px = (p.x - b.x) / b.w, py = (p.y - b.y) / b.h;
+    const ns = clamp(Z.s * f, 1, ZMAX);
+    const fx = (px - (Z.cx - 0.5 / Z.s)) * Z.s, fy = (py - (Z.cy - 0.5 / Z.s)) * Z.s;
+    Z.cx = px - fx / ns + 0.5 / ns; Z.cy = py - fy / ns + 0.5 / ns; Z.s = ns;
+    applyZoom();
+  }
+  function panBy(dx, dy) {
+    const svg = stageSvg(); if (!svg || Z.s <= 1) return;
+    const b = baseVB(svg), m = svg.getScreenCTM();
+    Z.cx -= dx / m.a / b.w; Z.cy -= dy / m.d / b.h;
+    applyZoom();
+  }
+  function zoomCenter(f) {
+    const r = $('#stage').getBoundingClientRect();
+    zoomAt(r.left + r.width / 2, r.top + r.height / 2, f);
+  }
+  $('#zoomIn').addEventListener('click', () => zoomCenter(1.5));
+  $('#zoomOut').addEventListener('click', () => zoomCenter(1 / 1.5));
+  $('#zoomReset').addEventListener('click', resetZoom);
+  (function zoomGestures() {
+    const stage = $('#stage'), pts = new Map();
+    let last = null; // {x, y, d} midpoint and spread of the active pointers
+    const snap = () => {
+      const a = [...pts.values()];
+      const x = a.reduce((s, p) => s + p.x, 0) / a.length, y = a.reduce((s, p) => s + p.y, 0) / a.length;
+      const d = a.length > 1 ? Math.hypot(a[0].x - a[1].x, a[0].y - a[1].y) : 0;
+      return { x, y, d };
+    };
+    stage.addEventListener('pointerdown', e => {
+      if (!pts.size) multiTouch = false;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      if (pts.size > 1) multiTouch = true;
+      last = snap();
+    });
+    stage.addEventListener('pointermove', e => {
+      if (!pts.has(e.pointerId)) return;
+      pts.set(e.pointerId, { x: e.clientX, y: e.clientY });
+      const now = snap();
+      if (pts.size > 1 && last.d && now.d) zoomAt(now.x, now.y, now.d / last.d);
+      panBy(now.x - last.x, now.y - last.y);
+      last = now;
+    });
+    const end = e => { pts.delete(e.pointerId); last = pts.size ? snap() : null; };
+    stage.addEventListener('pointerup', end);
+    stage.addEventListener('pointercancel', end);
+    stage.addEventListener('pointerleave', e => { if (e.pointerType === 'mouse') end(e); });
+    stage.addEventListener('wheel', e => {
+      e.preventDefault();
+      zoomAt(e.clientX, e.clientY, Math.exp(-e.deltaY * (e.ctrlKey ? 0.01 : 0.0015)));
+    }, { passive: false });
+    stage.addEventListener('dblclick', e => { if (Z.s > 1) resetZoom(); else zoomAt(e.clientX, e.clientY, 2.5); });
+    // iOS Safari: stop the page itself from pinch-zooming over the stage
+    stage.addEventListener('gesturestart', e => e.preventDefault());
+  })();
+
   (function stageTap() {
     const stage = $('#stage');
     let down = null;
     stage.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY }; });
     stage.addEventListener('pointerup', e => {
-      if (!down || !S.B) return;
+      if (!down || !S.B || multiTouch) { down = null; return; }
       const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y); down = null;
       if (moved > 10) return;
       const svg = stage.querySelector('svg'); if (!svg) return;
