@@ -118,13 +118,23 @@
     return { comp, list };
   }
 
-  // keep(label, into, area): optional veto that lets a small but important piece live
-  function mergeSmall(lab, w, h, minArea, keep) {
-    for (let pass = 0; pass < 5; pass++) {
+  // keep(label, into, area, s): optional veto that lets a small but important piece live.
+  // sal (0..255 per pixel, optional): important pieces (eyes, a nose, a logo) may be smaller.
+  function compSal(comp, n, sal) {
+    const sum = new Float64Array(n), cnt = new Float64Array(n);
+    for (let p = 0; p < comp.length; p++) { sum[comp[p]] += sal[p]; cnt[comp[p]]++; }
+    return Array.from(sum, (v, i) => v / (cnt[i] || 1) / 255);
+  }
+  function mergeSmall(lab, w, h, minArea, keep, sal, only) {
+    for (let pass = 0; pass < (only ? 1 : 5); pass++) {
       const { comp, list } = components(lab, w, h);
+      const cs = sal ? compSal(comp, list.length, sal) : null;
       const small = new Uint8Array(list.length);
       let any = false;
-      for (const c of list) if (c.area < minArea && !(c.label < 0 && c.edge)) { small[c.id] = 1; any = true; }
+      for (const c of list) {
+        const lim = cs ? minArea * (1 - 0.85 * cs[c.id]) : minArea;
+        if ((only ? only.has(c.id) : c.area < lim) && !(c.label < 0 && c.edge)) { small[c.id] = 1; any = true; }
+      }
       if (!any) break;
       const votes = new Map();
       const N = w * h;
@@ -143,12 +153,41 @@
         let best = null, bc = -1;
         m.forEach((cnt, L) => { const score = cnt * (L >= 0 ? 1.0001 : 1); if (score > bc) { bc = score; best = L; } });
         const info = list[c];
-        if (keep && info.label >= 0 && best !== null && keep(info.label, best, info.area)) return;
+        if (keep && info.label >= 0 && best !== null && keep(info.label, best, info.area, cs ? cs[c] : 0)) return;
         newLabel.set(c, best);
       });
       for (let p = 0; p < N; p++) { const c = comp[p]; if (small[c] && newLabel.has(c)) lab[p] = newLabel.get(c); }
     }
     return lab;
+  }
+
+  // ---------- 3a. what matters: a saliency map ----------
+  // Where would a person look? Spots that differ from their surroundings at a small
+  // scale (eyes, nose, mouth, a badge) or from the whole picture (the subject), weighted
+  // toward the subject: the cut-out object if the background was removed, else the
+  // centre. Based on centre-surround / frequency-tuned saliency (Itti 1998, Achanta 2009).
+  // Returns 0..255 per pixel.
+  function saliency(lab, fg, w, h) {
+    const N = w * h, ch = [0, 1, 2].map(c => { const v = new Float32Array(N); for (let i = 0; i < N; i++) v[i] = lab[i * 3 + c]; return v; });
+    const fine = ch.map(v => gauss(new Float32Array(v), w, h, 1.5));
+    const coarse = ch.map(v => gauss(new Float32Array(v), w, h, Math.max(6, 0.03 * Math.max(w, h))));
+    const m = [0, 0, 0]; let n = 0, cut = false;
+    for (let i = 0; i < N; i++) { if (!fg[i]) { cut = true; continue; } n++; for (let c = 0; c < 3; c++) m[c] += ch[c][i]; }
+    for (let c = 0; c < 3; c++) m[c] /= n || 1;
+    const raw = new Float32Array(N);
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const i = y * w + x; if (!fg[i]) continue;
+      const loc = Math.hypot(fine[0][i] - coarse[0][i], fine[1][i] - coarse[1][i], fine[2][i] - coarse[2][i]);
+      const glob = Math.hypot(fine[0][i] - m[0], fine[1][i] - m[1], fine[2][i] - m[2]);
+      const cx = (x / w - 0.5) / 0.35, cy = (y / h - 0.5) / 0.35;
+      const prior = cut ? 1 : 0.35 + 0.65 * Math.exp(-(cx * cx + cy * cy) / 2);
+      raw[i] = (loc * 0.65 + glob * 0.35) * prior;
+    }
+    gauss(raw, w, h, 2); // whole features, not single pixels
+    const sorted = Float32Array.from(raw).sort(), top = sorted[Math.floor(N * 0.99)] || 1;
+    const out = new Uint8Array(N);
+    for (let i = 0; i < N; i++) out[i] = Math.min(255, Math.round(raw[i] / top * 255));
+    return out;
   }
 
   // ---------- 3b. object-first segmentation ----------
@@ -253,13 +292,15 @@
   // Merge neighbouring regions, cheapest first. Cost is high only where the colours
   // differ AND the border between them is a sharp edge, so soft shading gradients and
   // glare fold into the object they sit on while real outlines survive.
-  function mergeRegions(reg, n, lab, w, h, target, minArea, cut) {
+  function mergeRegions(reg, n, lab, w, h, target, minArea, cut, sal, rpart) {
     const N = w * h;
-    const R = Array.from({ length: n }, () => ({ s: [0, 0, 0], n: 0, adj: new Map(), v: 0, alive: true }));
+    const R = Array.from({ length: n }, () => ({ s: [0, 0, 0], n: 0, sal: 0, adj: new Map(), v: 0, alive: true }));
     for (let p = 0; p < N; p++) {
       const r = reg[p]; if (r < 0) continue;
       const o = R[r]; o.s[0] += lab[p * 3]; o.s[1] += lab[p * 3 + 1]; o.s[2] += lab[p * 3 + 2]; o.n++;
+      if (sal) o.sal += sal[p] / 255;
     }
+    const imp = A => (sal ? A.sal / A.n : 0); // 0..1, how much people would look at it
     // edge strength across each border, measured over a 4px span so blurry edges still count
     const span = (p, q) => dLab(lab[p * 3], lab[p * 3 + 1], lab[p * 3 + 2], lab[q * 3], lab[q * 3 + 1], lab[q * 3 + 2]);
     const addEdge = (a, b, g) => {
@@ -276,16 +317,22 @@
       const A = R[a], B = R[b], e = A.adj.get(b);
       const d = dLab(A.s[0] / A.n, A.s[1] / A.n, A.s[2] / A.n, B.s[0] / B.n, B.s[1] / B.n, B.s[2] / B.n);
       const g = e.g / e.c;
-      const small = Math.min(1, Math.sqrt(Math.min(A.n, B.n) / minArea)); // crumbs merge first
+      const S = A.n < B.n ? A : B, s = imp(S);
+      const small = Math.min(1, Math.sqrt(S.n / (minArea * (1 - 0.85 * s)))); // crumbs merge first, not eyes
+      const keep = 1 + 3 * s * s; // important spots resist being swallowed
       // lighting changes lightness, rarely hue: a real hue change (grass vs dirt) is kept
       const dab = Math.hypot(A.s[1] / A.n - B.s[1] / B.n, A.s[2] / A.n - B.s[2] / B.n);
       const hue = 1 + Math.max(0, dab - 12) / 6;
-      return (d + 1) * Math.pow(g + 1, 1.5) * hue * small; // edge sharpness weighs most
+      // AI parts: merging across two different parts the model found is much costlier
+      const split = rpart && rpart[a] >= 0 && rpart[b] >= 0 && rpart[a] !== rpart[b] ? 6 : 1;
+      return (d + 1) * Math.pow(g + 1, 1.5) * hue * small * keep * split; // edge sharpness weighs most
     };
     const heap = new Heap();
     for (let a = 0; a < n; a++) R[a].adj.forEach((_, b) => { if (a < b) heap.push([cost(a, b), a, b, 0, 0]); });
     const parent = Int32Array.from({ length: n }, (_, i) => i);
-    let alive = n;
+    // count only full-size regions toward the target: small kept details (eyes, a nose)
+    // must not use up the budget and force big areas (forest, field) to merge instead
+    let alive = 0; for (const o of R) if (o.n >= minArea) alive++;
     while (heap.a.length) {
       const [c, a, b, va, vb] = heap.pop();
       const A = R[a], B = R[b];
@@ -293,10 +340,13 @@
       const mn = Math.min(A.n, B.n);
       // stop once only real outlines remain; a small piece with a very sharp outline
       // (a pin, a button, a logo) counts as important and is kept too
-      if (alive <= target && c > cut && (mn >= minArea || (c > cut * 6 && mn >= minArea / 3))) break;
+      const ms = A.n < B.n ? imp(A) : imp(B), lim = minArea * (1 - 0.85 * ms);
+      if (alive <= target && c > cut && (mn >= lim || (c > cut * 6 && mn >= lim / 3))) break;
       // fold b into a
-      A.s[0] += B.s[0]; A.s[1] += B.s[1]; A.s[2] += B.s[2]; A.n += B.n;
-      B.alive = false; parent[b] = a; alive--;
+      alive -= (A.n >= minArea) + (B.n >= minArea);
+      A.s[0] += B.s[0]; A.s[1] += B.s[1]; A.s[2] += B.s[2]; A.n += B.n; A.sal += B.sal;
+      alive += A.n >= minArea;
+      B.alive = false; parent[b] = a;
       A.adj.delete(b);
       B.adj.forEach((e, t) => {
         if (t === a) return;
@@ -314,7 +364,7 @@
   }
 
   // One colour per region: trimmed mean that skips the darkest shadows and brightest glare.
-  function regionColors(reg, px, lab, N) {
+  function regionColors(reg, px, lab, N, sal) {
     const byR = new Map();
     for (let p = 0; p < N; p++) { const r = reg[p]; if (r < 0) continue; let a = byR.get(r); if (!a) byR.set(r, a = []); a.push(p); }
     const out = [];
@@ -325,7 +375,10 @@
       for (const p of ps) { const L = lab[p * 3]; if (L < lo || L > hi) continue; s[0] += px[p * 4]; s[1] += px[p * 4 + 1]; s[2] += px[p * 4 + 2]; c++; }
       if (!c) for (const p of ps) { s[0] += px[p * 4]; s[1] += px[p * 4 + 1]; s[2] += px[p * 4 + 2]; c++; }
       const rgb = [s[0] / c, s[1] / c, s[2] / c];
-      out.push({ r, n: ps.length, rgb, lab: rgbToLab(Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])) });
+      // palette weight: what people look at (a face, a tongue) earns its own fabric colour
+      // ahead of a big but dull stretch of background
+      let sm = 0; if (sal) { for (const p of ps) sm += sal[p]; sm /= ps.length * 255; }
+      out.push({ r, n: ps.length, wt: ps.length * (sal ? 0.5 + 3 * sm * sm : 1), rgb, lab: rgbToLab(Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])) });
     });
     return out;
   }
@@ -337,9 +390,9 @@
     // full Lab here: lighting was already forgiven when regions were merged, so the
     // palette should match what the eye sees (dark navy and light blue are different fabrics)
     const d2 = (x, c) => (x[0] - c[0]) ** 2 + (x[1] - c[1]) ** 2 + (x[2] - c[2]) ** 2;
-    const centers = [regs.reduce((a, b) => (b.n > a.n ? b : a)).lab.slice()];
+    const centers = [regs.reduce((a, b) => (b.wt > a.wt ? b : a)).lab.slice()];
     while (centers.length < k) {
-      const ds = regs.map(g => Math.min(...centers.map(c => d2(g.lab, c))) * g.n);
+      const ds = regs.map(g => Math.min(...centers.map(c => d2(g.lab, c))) * g.wt);
       let t = rand() * ds.reduce((a, b) => a + b, 0), pick = regs[regs.length - 1];
       for (let i = 0; i < regs.length; i++) { t -= ds[i]; if (t <= 0) { pick = regs[i]; break; } }
       centers.push(pick.lab.slice());
@@ -347,13 +400,13 @@
     const nearest = x => { let bd = Infinity, bi = 0; centers.forEach((c, i) => { const d = d2(x, c); if (d < bd) { bd = d; bi = i; } }); return bi; };
     for (let it = 0; it < 20; it++) {
       const acc = centers.map(() => [0, 0, 0, 0]);
-      for (const g of regs) { const a = acc[nearest(g.lab)]; a[0] += g.lab[0] * g.n; a[1] += g.lab[1] * g.n; a[2] += g.lab[2] * g.n; a[3] += g.n; }
+      for (const g of regs) { const a = acc[nearest(g.lab)]; a[0] += g.lab[0] * g.wt; a[1] += g.lab[1] * g.wt; a[2] += g.lab[2] * g.wt; a[3] += g.wt; }
       acc.forEach((a, i) => { if (a[3]) centers[i] = [a[0] / a[3], a[1] / a[3], a[2] / a[3]]; });
     }
     // Lighting liberty: palette colours this close are the same material in light vs shade
     // (glare on a dial, a shadowed strap), so fold them together.
     const SAME = 6, wt = centers.map(() => 0);
-    regs.forEach(g => { wt[nearest(g.lab)] += g.n; });
+    regs.forEach(g => { wt[nearest(g.lab)] += g.wt; });
     for (;;) {
       let bi = -1, bj = -1, bd = SAME * SAME;
       for (let i = 0; i < centers.length; i++) for (let j = i + 1; j < centers.length; j++) {
@@ -365,10 +418,14 @@
       wt[bi] = t; centers.splice(bj, 1); wt.splice(bj, 1);
     }
     // a small piece in a colour nothing else has (a gold pin, a red logo) gets its own
-    // colour instead of being painted like its big neighbour (at most 2 extra)
-    for (let extra = 0; extra < 2; extra++) {
-      let far = null, fd = 25 * 25;
-      for (const g of regs) { const c = centers[nearest(g.lab)], d = d2(g.lab, c); if (d > fd) { fd = d; far = g; } }
+    // colour instead of being painted like its big neighbour (at most 3 extra)
+    // (the most noticeable one first: far off in colour AND something people look at)
+    for (let extra = 0; extra < 3; extra++) {
+      let far = null, fs = 0;
+      for (const g of regs) {
+        const d = d2(g.lab, centers[nearest(g.lab)]); if (d < 18 * 18) continue;
+        const sc = Math.sqrt(d) * Math.sqrt(g.wt); if (sc > fs) { fs = sc; far = g; }
+      }
       if (!far) break;
       centers.push(far.lab.slice());
     }
@@ -383,7 +440,7 @@
       let best = gs[0], bs = Infinity;
       for (const a of gs) {
         let sum = 0;
-        for (const b of gs) sum += b.n * Math.sqrt(d2(a.lab, b.lab));
+        for (const b of gs) sum += b.wt * Math.sqrt(d2(a.lab, b.lab));
         if (sum < bs) { bs = sum; best = a; }
       }
       return toHex(best.rgb[0], best.rgb[1], best.rgb[2]);
@@ -391,18 +448,26 @@
     return { regionTo: new Map(regs.map((g, i) => [g.r, remap.get(assign[i])])), colors };
   }
 
-  function segment(px, w, h, k, cfg) {
+  function segment(px, w, h, k, cfg, parts) {
     const N = w * h, { lab, fg } = labImage(px, N);
     const labels = new Int16Array(N).fill(-1);
     let fgN = 0; for (let i = 0; i < N; i++) fgN += fg[i];
-    if (!fgN) return { labels, colors: [] };
+    if (!fgN) return { labels, colors: [], sal: new Uint8Array(N) };
+    const sal = saliency(lab, fg, w, h);
     const sp = slic(lab, fg, w, h, cfg.sp);
     const { reg, n } = regionsFrom(sp.label, w, h, Math.max(4, (sp.S * sp.S) >> 3));
     const minArea = Math.max(8, fgN * cfg.min);
-    const merged = mergeRegions(reg, n, lab, w, h, Math.max(k + 2, cfg.objects), minArea, cfg.cut);
-    const { regionTo, colors } = paletteFromRegions(regionColors(merged, px, lab, N), k);
+    // each superpixel region belongs to the AI part most of it lies in (if any)
+    let rpart = null;
+    if (parts) {
+      const votes = Array.from({ length: n }, () => new Map());
+      for (let p = 0; p < N; p++) if (reg[p] >= 0) { const m = votes[reg[p]]; m.set(parts[p], (m.get(parts[p]) || 0) + 1); }
+      rpart = votes.map(m => { let b = -1, bc = 0; m.forEach((c, l) => { if (c > bc) { bc = c; b = l; } }); return b; });
+    }
+    const merged = mergeRegions(reg, n, lab, w, h, Math.max(k + 2, cfg.objects), minArea, cfg.cut, sal, rpart);
+    const { regionTo, colors } = paletteFromRegions(regionColors(merged, px, lab, N, sal), k);
     for (let p = 0; p < N; p++) if (merged[p] >= 0) labels[p] = regionTo.get(merged[p]);
-    return { labels, colors };
+    return { labels, colors, sal };
   }
 
   // ---------- 3c. text & fine detail ----------
@@ -794,7 +859,7 @@
     // shape: label-smoothing sigma (px), line: outline-smoothing sigma (px)
     // sp: superpixels, objects: most shapes kept before colouring, cut: merge cost that counts as a real outline
     1: { r: 5, min: 0.008, shape: 3.2, line: 2.2, sp: 300, objects: 8, cut: 400, pieces: 8 }, 2: { r: 4, min: 0.004, shape: 2.6, line: 1.8, sp: 500, objects: 14, cut: 280, pieces: 14 },
-    3: { r: 3, min: 0.003, shape: 2.0, line: 1.5, sp: 800, objects: 24, cut: 200, pieces: 22 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1, sp: 1200, objects: 40, cut: 140, pieces: 35 },
+    3: { r: 3, min: 0.003, shape: 2.0, line: 1.5, sp: 800, objects: 24, cut: 200, pieces: 26 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1, sp: 1200, objects: 40, cut: 140, pieces: 35 },
     5: { r: 1, min: 0.0004, shape: 1.0, line: 0.8, sp: 1800, objects: 64, cut: 100, pieces: 55 }
   };
 
@@ -808,7 +873,20 @@
     if (cfg.r >= 3) px = kuwahara(px, w, h, Math.max(1, cfg.r - 1));
     const q = segment(px, w, h, k, cfg);
     const t = detectText(data, w, h, q.labels, q.colors);
-    return { w, h, k: t.colors.length, labels: q.labels, baseColors: t.colors, text: t.text };
+    return { w, h, k: t.colors.length, labels: q.labels, baseColors: t.colors, text: t.text, sal: q.sal };
+  }
+
+  // Stage A guided by AI parts: the model's parts (face, strap, dial...) act as firm
+  // outlines that merging won't cross; inside each part the usual detail and colour
+  // logic still keeps eyes, noses and text.
+  function stageAFromParts(imageData, parts, k, detail) {
+    const { width: w, height: h, data } = imageData;
+    const cfg = DETAIL[detail] || DETAIL[3];
+    let px = kuwahara(data, w, h, cfg.r);
+    if (cfg.r >= 3) px = kuwahara(px, w, h, Math.max(1, cfg.r - 1));
+    const q = segment(px, w, h, k, cfg, parts);
+    const t = detectText(data, w, h, q.labels, q.colors);
+    return { w, h, k: t.colors.length, labels: q.labels, baseColors: t.colors, text: t.text, sal: q.sal };
   }
 
   // Stage B (fast): merges, cleanup, erasing, layers + geometry
@@ -833,7 +911,8 @@
       const p = labC[l], q = labC[into];
       return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) > 35;
     };
-    mergeSmall(lab, w, h, minArea, important);
+    const sal = A.sal && A.sal.length === w * h ? A.sal : null;
+    mergeSmall(lab, w, h, minArea, important, sal);
     // user erasing: tap points -> remove that connected piece
     // text pieces (letters, markers) as their own connected parts
     const T = A.text && A.text.length === w * h ? A.text : null;
@@ -854,7 +933,7 @@
       if (lab[y * w + x] < 0) continue;
       for (let i = 0; i < lab.length; i++) if (comp[i] === c) lab[i] = -1;
     }
-    if ((settings.erased || []).length) mergeSmall(lab, w, h, minArea, important);
+    if ((settings.erased || []).length) mergeSmall(lab, w, h, minArea, important, sal);
     // Borders between similar colours (shading bands) are where noise makes the
     // worst wobble, so straighten those hard; crisp, high-contrast edges are left alone.
     const similar = (a, b) => {
@@ -865,13 +944,18 @@
     lab = smoothLabels(lab, w, h, k, Math.max(4, 0.02 * Math.max(w, h)) * Math.max(0.75, cfg.shape / 2), similar);
     // round off stair-steps and slivers everywhere, then re-absorb any crumbs that created
     lab = smoothLabels(lab, w, h, k, cfg.shape);
-    mergeSmall(lab, w, h, minArea, important);
-    // Piece budget: a patch someone can actually cut and sew. Fold the smallest pieces
-    // into their neighbours until the count fits the detail level (text is extra).
+    mergeSmall(lab, w, h, minArea, important, sal);
+    // Piece budget: a patch someone can actually cut and sew. Fold the least important
+    // pieces (small AND unremarkable) into their neighbours until the count fits the
+    // detail level; a small eye or nose outranks a big patch of grass texture.
     for (let pass = 0; pass < 4; pass++) {
-      const areas = components(lab, w, h).list.filter(c => c.label >= 0).map(c => c.area).sort((a, b) => a - b);
-      if (areas.length <= cfg.pieces) break;
-      mergeSmall(lab, w, h, areas[areas.length - cfg.pieces - 1] + 1);
+      const { comp, list } = components(lab, w, h), cs = sal ? compSal(comp, list.length, sal) : null;
+      const score = c => c.area * (cs ? 0.15 + 4 * cs[c.id] * cs[c.id] : 1);
+      const fg = list.filter(c => c.label >= 0);
+      if (fg.length <= cfg.pieces) break;
+      const cutoff = fg.map(score).sort((a, b) => a - b)[fg.length - cfg.pieces - 1];
+      const fold = new Set(fg.filter(c => score(c) <= cutoff).map(c => c.id));
+      mergeSmall(lab, w, h, 0, null, null, fold);
     }
     // stamp text back on top of whatever survived cleanup (never onto erased/background)
     const hasText = new Set();
@@ -974,5 +1058,5 @@
     return frac;
   }
 
-  global.PatchPipeline = { stageA, stageB, templates, removeBackgroundSimple };
+  global.PatchPipeline = { stageA, stageAFromParts, stageB, templates, removeBackgroundSimple };
 })(typeof self !== 'undefined' ? self : this);

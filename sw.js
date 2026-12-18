@@ -1,6 +1,6 @@
 /* Offline cache. Bump VERSION when files change. */
-const VERSION = 'pm-v13';
-const CORE = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/pipeline.js',
+const VERSION = 'pm-v14';
+const CORE = ['./', 'index.html', 'css/app.css', 'js/app.js', 'js/pipeline.js', 'js/aipatch.js',
   'vendor/d3-array.min.js', 'vendor/d3-contour.min.js', 'vendor/ag-psd.min.js',
   'manifest.webmanifest', 'icons/icon-180.png', 'icons/icon-192.png', 'icons/icon-512.png'];
 self.addEventListener('install', e => {

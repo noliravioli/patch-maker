@@ -198,7 +198,7 @@
     const savedA = !fresh && p.A ? p.A : null;
     if (!fresh) p = { ...p, src: null, orig: null, A: undefined };
     p.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULTS)), p.settings || {});
-    S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1; S.work = null;
+    S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1; S.work = null; S.aiParts = null;
     Z.s = 1; Z.cx = Z.cy = 0.5;
     $('#patchName').value = p.name;
     show('editor');
@@ -208,7 +208,7 @@
     busy(true, 'Opening…');
     await nextFrame();
     if (savedA) {
-      S.A = savedA; S.Akey = p.settings.k + '|' + p.settings.detail;
+      S.A = savedA; S.Akey = aKey();
       syncPhotoControls();
       await compute(false);
       return;
@@ -237,23 +237,31 @@
     const ctx = cv.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0, cv.width, cv.height);
     S.work = ctx.getImageData(0, 0, cv.width, cv.height);
+    S.aiParts = null; set().ai = false; // parts belong to the old photo
     syncPhotoControls();
   }
   // Without the photo (a reopened saved patch), photo-based tools can't run.
   function syncPhotoControls() {
     const has = !!S.patch.src;
     $('#restorePhoto').hidden = !(has && S.patch.orig);
-    ['#kIn', '#detailIn', '#aiBg', '#recrop'].forEach(sel => { $(sel).disabled = !has; });
+    ['#kIn', '#detailIn', '#aiBg', '#recrop', '#aiPatch'].forEach(sel => { $(sel).disabled = !has; });
+    syncAiControls();
     $('#noPhotoNote').hidden = has;
   }
 
+  // AI draft on: the model's parts shape the patch; off: the standard colour-first pass
+  const aiOn = () => !!(set().ai && S.aiParts);
+  const aKey = () => (set().ai ? 'ai|' : '') + set().k + '|' + set().detail;
   async function compute(full) {
     const st = set();
-    const key = st.k + '|' + st.detail;
+    const key = aKey();
     busy(true, key !== S.Akey || full ? 'Finding colors…' : 'Updating shapes…');
     await nextFrame();
     try {
-      if (S.work && (full || key !== S.Akey || !S.A)) { S.A = PatchPipeline.stageA(S.work, st.k, st.detail); S.Akey = key; }
+      if (S.work && (full || key !== S.Akey || !S.A)) {
+        S.A = aiOn() ? PatchPipeline.stageAFromParts(S.work, S.aiParts, st.k, st.detail) : PatchPipeline.stageA(S.work, st.k, st.detail);
+        S.Akey = key;
+      }
       busy(true, 'Tracing outlines…'); await nextFrame();
       S.B = PatchPipeline.stageB(S.A, st);
       S.selected = -1;
@@ -691,6 +699,48 @@
       bgRunning = false;
     }
   });
+  // ---------- AI patch: a first draft from an on-device model ----------
+  // Cuts out the background (same AI as above) if it hasn't been, then a "segment
+  // anything" model finds the object's parts. You can tweak the draft like any patch,
+  // or switch back to the standard version at any time.
+  let aiRunning = false;
+  function syncAiControls() {
+    const on = !!(S.patch && set().ai && S.aiParts);
+    $('#aiPatch').textContent = on ? '✨ AI draft is on' : '✨ Make AI draft';
+    $('#aiPatch').classList.toggle('secondary', !on);
+    $('#aiOff').hidden = !on;
+  }
+  const hasCutout = id => { for (let i = 3; i < id.data.length; i += 16) if (id.data[i] < 128) return true; return false; };
+  $('#aiPatch').addEventListener('click', async () => {
+    if (aiRunning || !S.patch || !S.work) return;
+    if (set().ai && S.aiParts) return; // already on
+    aiRunning = true;
+    const src0 = S.patch.src;
+    try {
+      if (!hasCutout(S.work)) {
+        busy(true, 'Removing background…');
+        let out = null;
+        try { out = await aiRemoveBackground(S.patch.src); } catch (err) { console.warn('AI patch: background removal skipped', err); }
+        if (S.patch.src !== src0) return;
+        if (out) { S.patch.orig = S.patch.orig || S.patch.src; S.patch.src = out; await loadWork(); }
+      }
+      const work = S.work;
+      const parts = await AIPatch.findParts(work, msg => busy(true, msg));
+      if (S.work !== work) return; // photo changed meanwhile
+      if (!parts) { busy(false); toast('The AI couldn’t find clear parts. Keeping the standard version.'); return; }
+      S.aiParts = parts; set().ai = true;
+      await compute(true); save();
+      toast('AI draft ready. Tweak it like any patch, or tap “Use standard version”.');
+    } catch (err) {
+      console.error('AI patch failed:', err); busy(false);
+      toast((navigator.onLine === false ? 'Offline: ' : '') + 'AI draft unavailable. Keeping the standard version.');
+    } finally {
+      aiRunning = false; syncAiControls(); syncPhotoControls();
+    }
+  });
+  $('#aiOff').addEventListener('click', async () => {
+    set().ai = false; syncAiControls(); await compute(true); save();
+  });
   $('#restorePhoto').addEventListener('click', async () => {
     if (!S.patch.orig) return;
     S.patch.src = S.patch.orig; S.patch.orig = null;
@@ -698,7 +748,7 @@
   });
 
   // ---------- saving ----------
-  const packA = A => A && { w: A.w, h: A.h, k: A.k, labels: A.labels, baseColors: A.baseColors, text: A.text };
+  const packA = A => A && { w: A.w, h: A.h, k: A.k, labels: A.labels, baseColors: A.baseColors, text: A.text, sal: A.sal };
   let saveT;
   function save(now) {
     clearTimeout(saveT);
