@@ -2,6 +2,8 @@
 
 Photo → outline → color blocks → appliqué templates. Static web app (PWA) that runs fully on-device on iPhone/iPad. No build step, no server, no AI tokens.
 
+**Privacy:** photos never leave the device and are not saved. Saved patches keep only the flat color design (no photo). The AI background remover runs on-device; it only downloads its model.
+
 ## Run locally
 ```
 python3 -m http.server 8000

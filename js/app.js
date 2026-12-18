@@ -31,8 +31,7 @@
     put(p) { return this.db ? this.req(this.store('readwrite').put(p)) : Promise.resolve(); },
     del(id) { return this.db ? this.req(this.store('readwrite').delete(id)) : Promise.resolve(); }
   };
-  // Blobs are stored as {buf, type} for best iOS compatibility
-  const pack = async b => b ? { buf: await b.arrayBuffer(), type: b.type } : null;
+  // Legacy records stored photo blobs as {buf, type}; only read now, to migrate them away
   const unpack = o => o ? new Blob([o.buf], { type: o.type }) : null;
 
   // ---------- state ----------
@@ -191,17 +190,25 @@
 
   // ---------- EDITOR ----------
   async function openPatch(p, fresh) {
-    if (!fresh) { p = { ...p, src: unpack(p.src), orig: unpack(p.orig) }; }
+    // Saved patches keep only the color map (design), never the photo.
+    const savedA = !fresh && p.A ? p.A : null;
+    if (!fresh) p = { ...p, src: null, orig: null, A: undefined };
     p.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULTS)), p.settings || {});
-    S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1;
+    S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1; S.work = null;
     $('#patchName').value = p.name;
     show('editor');
     syncControls();
-    busy(true, 'Opening photo…');
+    busy(true, 'Opening…');
     await nextFrame();
+    if (savedA) {
+      S.A = savedA; S.Akey = p.settings.k + '|' + p.settings.detail;
+      syncPhotoControls();
+      await compute(false);
+      return;
+    }
     try { await loadWork(); } catch (err) {
       console.error(err); busy(false);
-      toast('Couldn’t open this patch’s photo'); show('home'); renderHome();
+      toast('Couldn’t open this patch'); show('home'); renderHome();
       return;
     }
     await compute(true);
@@ -217,7 +224,14 @@
     const ctx = cv.getContext('2d', { willReadFrequently: true });
     ctx.drawImage(img, 0, 0, cv.width, cv.height);
     S.work = ctx.getImageData(0, 0, cv.width, cv.height);
-    $('#restorePhoto').hidden = !S.patch.orig;
+    syncPhotoControls();
+  }
+  // Without the photo (a reopened saved patch), photo-based tools can't run.
+  function syncPhotoControls() {
+    const has = !!S.patch.src;
+    $('#restorePhoto').hidden = !(has && S.patch.orig);
+    ['#kIn', '#detailIn', '#aiBg', '#recrop'].forEach(sel => { $(sel).disabled = !has; });
+    $('#noPhotoNote').hidden = has;
   }
 
   async function compute(full) {
@@ -226,7 +240,7 @@
     busy(true, key !== S.Akey || full ? 'Finding colors…' : 'Updating shapes…');
     await nextFrame();
     try {
-      if (full || key !== S.Akey || !S.A) { S.A = PatchPipeline.stageA(S.work, st.k, st.detail); S.Akey = key; }
+      if (S.work && (full || key !== S.Akey || !S.A)) { S.A = PatchPipeline.stageA(S.work, st.k, st.detail); S.Akey = key; }
       busy(true, 'Tracing outlines…'); await nextFrame();
       S.B = PatchPipeline.stageB(S.A, st);
       S.selected = -1;
@@ -445,7 +459,7 @@
     set().style = set().style === 'dark' ? 'light' : 'dark'; render(); save();
   });
   $('#patchName').addEventListener('input', e => { S.patch.name = e.target.value || 'Untitled patch'; save(); });
-  $('#recrop').addEventListener('click', () => startCrop(S.patch.orig || S.patch.src, S.patch));
+  $('#recrop').addEventListener('click', () => { if (S.patch.src) startCrop(S.patch.orig || S.patch.src, S.patch); });
   $('#edBack').addEventListener('click', async () => { await save(true); show('home'); renderHome(); });
 
   // Background removal: AI model (downloaded once from CDN, then cached by sw.js), with an
@@ -536,6 +550,7 @@
   });
 
   // ---------- saving ----------
+  const packA = A => A && { w: A.w, h: A.h, k: A.k, labels: A.labels, baseColors: A.baseColors };
   let saveT;
   function save(now) {
     clearTimeout(saveT);
@@ -547,7 +562,8 @@
       try {
         await DB.put({
           id: p.id, name: p.name, created: p.created, updated: p.updated, thumb: p.thumb,
-          settings: p.settings, src: await pack(p.src), orig: await pack(p.orig)
+          settings: p.settings, A: packA(S.A)
+          // Photos (src/orig) are deliberately NOT saved: only the flat color map used to draw the design.
         });
       } catch (err) {
         console.error('Save failed:', err);
@@ -747,9 +763,40 @@
     $('#print').innerHTML = html;
   }
 
+  // Older versions stored the uploaded photo. Convert those patches to the color map only and delete the photo.
+  async function purgeSavedPhotos() {
+    let list = [];
+    try { list = await DB.all(); } catch (e) { return; }
+    for (const rec of list) {
+      if (!rec.src && !rec.orig) continue;
+      try {
+        const st = Object.assign(JSON.parse(JSON.stringify(DEFAULTS)), rec.settings || {});
+        let A = rec.A || null;
+        if (!A && rec.src) {
+          const img = await loadImage(unpack(rec.src));
+          const sc = Math.min(1, WORK_MAX / Math.max(img.naturalWidth, img.naturalHeight));
+          const cv = document.createElement('canvas');
+          cv.width = Math.max(8, Math.round(img.naturalWidth * sc));
+          cv.height = Math.max(8, Math.round(img.naturalHeight * sc));
+          const ctx = cv.getContext('2d', { willReadFrequently: true });
+          ctx.drawImage(img, 0, 0, cv.width, cv.height);
+          A = packA(PatchPipeline.stageA(ctx.getImageData(0, 0, cv.width, cv.height), st.k, st.detail));
+        }
+        const clean = { ...rec, A };
+        delete clean.src; delete clean.orig;
+        await DB.put(clean);
+      } catch (err) {
+        console.error('Could not convert saved patch; deleting its photo anyway', err);
+        const clean = { ...rec }; delete clean.src; delete clean.orig;
+        try { await DB.put(clean); } catch (e) { /* ignore */ }
+      }
+    }
+  }
+
   // ---------- boot ----------
   async function boot() {
     try { await DB.open(); } catch (e) { toast('Storage unavailable: patches will not be saved'); }
+    await purgeSavedPhotos();
     renderHome();
     if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
       navigator.serviceWorker.register('sw.js').catch(() => {});
