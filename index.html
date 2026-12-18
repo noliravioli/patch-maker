@@ -132,6 +132,14 @@
             <p class="muted small">Lower = fewer, bigger pieces (easier to cut).</p>
           </div>
           <div class="field">
+            <label>AI first draft <small>(beta)</small></label>
+            <div class="row">
+              <button id="aiPatch" class="secondary">✨ Make AI draft</button>
+              <button id="aiOff" class="ghost small" hidden>Use standard version</button>
+            </div>
+            <p class="muted small">The AI removes the background and finds each part (face, strap, dial…). Tweak the draft, or go back to the standard version anytime. Runs on your device: the first run downloads about 12 MB (plus 45 MB for the background remover), then works offline.</p>
+          </div>
+          <div class="field">
             <label>Background</label>
             <div class="row">
               <button id="aiBg" class="secondary">Remove background (AI)</button>
@@ -212,6 +220,7 @@
 <script src="vendor/d3-array.min.js"></script>
 <script src="vendor/d3-contour.min.js"></script>
 <script src="js/pipeline.js"></script>
+<script src="js/aipatch.js"></script>
 <script src="js/app.js"></script>
 </body>
 </html>
