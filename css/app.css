@@ -158,11 +158,14 @@ select { padding: 8px; border-radius: 10px; border: 1.5px solid var(--line); bac
   .page header p { font-size: 9.5pt; margin: 0 0 8pt; }
   .page .sw { width: 16pt; height: 16pt; border-radius: 4pt; border: 1px solid #000; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .art { display: flex; justify-content: center; }
-  .art svg { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
+  .art svg { display: block; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .key { columns: 2; font-size: 10pt; padding: 0; list-style: none; margin-top: 10pt; }
   .key li { display: flex; align-items: center; gap: 6pt; margin: 3pt 0; }
   .key i { width: 14pt; height: 14pt; border: 1px solid #000; display: inline-block; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
   .test-sq { display: flex; align-items: center; gap: 8pt; font-size: 8pt; margin-bottom: 8pt; }
   .test-sq div { width: 1in; height: 1in; border: 1px solid #000; }
   .warn { font-size: 10pt; font-weight: bold; }
+  .sheet .item { position: absolute; margin: 0.3in; }
+  .sheet .item span { display: block; height: 0.17in; font-size: 7pt; line-height: 0.17in; white-space: nowrap; overflow: hidden; }
+  .sheet .item svg { -webkit-print-color-adjust: exact; print-color-adjust: exact; }
 }
