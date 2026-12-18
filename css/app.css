@@ -152,6 +152,7 @@ select { padding: 8px; border-radius: 10px; border: 1.5px solid var(--line); bac
   body { background: #fff; }
   #app { display: none !important; }
   #print { display: block; }
+  .page + .page { break-before: page; }
   .page { break-inside: avoid; font-family: -apple-system, Helvetica, Arial, sans-serif; color: #000; }
   .page header h1 { font-size: 16pt; margin: 0 0 2pt; display: flex; align-items: center; gap: 8pt; }
   .page header p { font-size: 9.5pt; margin: 0 0 8pt; }
