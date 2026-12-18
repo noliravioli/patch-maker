@@ -233,17 +233,126 @@
     return a;
   }
 
-  function blur3(v, W, H) {
-    const t = new Float64Array(v.length);
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-      const p = y * W + x;
-      t[p] = (v[p] + (x > 0 ? v[p - 1] : v[p]) + (x < W - 1 ? v[p + 1] : v[p])) / 3;
+  // separable Gaussian blur (edge-clamped), in place
+  function gaussKernel(sigma) {
+    const r = Math.max(1, Math.ceil(sigma * 3)), k = new Float32Array(2 * r + 1);
+    let s = 0;
+    for (let i = -r; i <= r; i++) { k[i + r] = Math.exp(-(i * i) / (2 * sigma * sigma)); s += k[i + r]; }
+    for (let i = 0; i < k.length; i++) k[i] /= s;
+    return { k, r };
+  }
+  function boxPass(src, dst, w, h, r, horiz) {
+    const n = horiz ? w : h, m = horiz ? h : w, st = horiz ? 1 : w, ls = horiz ? w : 1, inv = 1 / (2 * r + 1);
+    for (let j = 0; j < m; j++) {
+      const base = j * ls;
+      const at = i => src[base + (i < 0 ? 0 : i >= n ? n - 1 : i) * st];
+      let acc = 0;
+      for (let i = -r; i <= r; i++) acc += at(i);
+      for (let i = 0; i < n; i++) { dst[base + i * st] = acc * inv; acc += at(i + r + 1) - at(i - r); }
     }
-    for (let y = 0; y < H; y++) for (let x = 0; x < W; x++) {
-      const p = y * W + x;
-      v[p] = (t[p] + (y > 0 ? t[p - W] : t[p]) + (y < H - 1 ? t[p + W] : t[p])) / 3;
+  }
+  function gauss(v, w, h, sigma, tmp) {
+    if (sigma <= 0) return v;
+    if (sigma > 3) { // three box blurs ~ Gaussian, cost independent of sigma
+      const t = tmp || new Float32Array(v.length), r = Math.max(1, Math.round(Math.sqrt(4 * sigma * sigma + 1) / 2 - 0.5));
+      for (let it = 0; it < 3; it++) { boxPass(v, t, w, h, r, true); boxPass(t, v, w, h, r, false); }
+      return v;
+    }
+    const { k, r } = gaussKernel(sigma);
+    const t = tmp || new Float32Array(v.length);
+    for (let y = 0; y < h; y++) {
+      const row = y * w;
+      for (let x = 0; x < w; x++) {
+        let a = 0;
+        for (let i = -r; i <= r; i++) { const xx = x + i < 0 ? 0 : x + i >= w ? w - 1 : x + i; a += v[row + xx] * k[i + r]; }
+        t[row + x] = a;
+      }
+    }
+    for (let y = 0; y < h; y++) {
+      for (let x = 0; x < w; x++) {
+        let a = 0;
+        for (let i = -r; i <= r; i++) { const yy = y + i < 0 ? 0 : y + i >= h ? h - 1 : y + i; a += t[yy * w + x] * k[i + r]; }
+        v[y * w + x] = a;
+      }
     }
     return v;
+  }
+
+  // Blur each label's indicator and re-assign every pixel to the strongest one.
+  // Rounds off jagged stair-steps, spurs and hairline slivers while keeping
+  // neighbouring regions tiled (no gaps, no overlaps). Label -1 = background.
+  function labelFields(lab, w, h, k, sigma) {
+    const N = w * h, tmp = new Float32Array(N), fields = new Array(k + 1).fill(null);
+    for (let L = -1; L < k; L++) {
+      let any = false;
+      for (let i = 0; i < N; i++) if (lab[i] === L) { any = true; break; }
+      if (!any) continue;
+      const f = new Float32Array(N);
+      for (let i = 0; i < N; i++) if (lab[i] === L) f[i] = 1;
+      fields[L + 1] = gauss(f, w, h, sigma, tmp);
+    }
+    return fields;
+  }
+  function smoothLabels(lab, w, h, k, sigma, allow) {
+    if (sigma <= 0) return lab;
+    const fields = labelFields(lab, w, h, k, sigma), N = w * h, out = new Int16Array(N);
+    for (let i = 0; i < N; i++) {
+      const cur = lab[i];
+      let best = -Infinity, bl = cur;
+      for (let j = 0; j < fields.length; j++) {
+        const f = fields[j]; if (!f || f[i] <= best + 1e-6) continue;
+        if (allow && j - 1 !== cur && !allow(cur, j - 1)) continue;
+        best = f[i]; bl = j - 1;
+      }
+      out[i] = bl;
+    }
+    return out;
+  }
+  function hexToLab(hex) {
+    const n = parseInt(hex.slice(1), 16);
+    return rgbToLab((n >> 16) & 255, (n >> 8) & 255, n & 255);
+  }
+  // Signed "how much this pixel belongs to set S" field: (best member) - (best non-member).
+  // Its zero level is exactly the argmax boundary, so neighbouring outlines coincide.
+  function marginField(fields, members, N) {
+    const m = new Float32Array(N);
+    for (let i = 0; i < N; i++) {
+      let a = -1, b = -1;
+      for (let j = 0; j < fields.length; j++) {
+        const f = fields[j]; if (!f) continue;
+        if (members(j - 1)) { if (f[i] > a) a = f[i]; } else if (f[i] > b) b = f[i];
+      }
+      m[i] = a - b;
+    }
+    return m;
+  }
+
+  // closed-ring Gaussian smoothing (by arc length ~1px per point)
+  function smoothRing(pts, sigma) {
+    const n = pts.length;
+    if (sigma <= 0 || n < 5) return pts;
+    const { k, r } = gaussKernel(sigma);
+    const rr = Math.min(r, Math.floor((n - 1) / 2));
+    const out = new Array(n);
+    for (let i = 0; i < n; i++) {
+      let x = 0, y = 0, s = 0;
+      for (let j = -rr; j <= rr; j++) { const p = pts[(i + j + n) % n], wgt = k[j + r]; x += p[0] * wgt; y += p[1] * wgt; s += wgt; }
+      out[i] = [x / s, y / s];
+    }
+    return out;
+  }
+  // resample a closed ring to ~even spacing so smoothing acts by distance, not vertex count
+  function resample(pts, step) {
+    const out = [], n = pts.length;
+    let carry = 0;
+    for (let i = 0; i < n; i++) {
+      const p = pts[i], q = pts[(i + 1) % n];
+      const len = Math.hypot(q[0] - p[0], q[1] - p[1]);
+      let t = carry;
+      while (t < len) { const u = t / len; out.push([p[0] + (q[0] - p[0]) * u, p[1] + (q[1] - p[1]) * u]); t += step; }
+      carry = t - len;
+    }
+    return out.length >= 3 ? out : pts;
   }
 
   function rdp(pts, eps) {
@@ -264,46 +373,52 @@
     return pts.filter((_, i) => keep[i]);
   }
 
-  function chaikin(pts, iters) {
-    for (let k = 0; k < iters; k++) {
-      const out = [], n = pts.length;
-      for (let i = 0; i < n; i++) {
-        const p = pts[i], q = pts[(i + 1) % n];
-        out.push([0.75 * p[0] + 0.25 * q[0], 0.75 * p[1] + 0.25 * q[1]]);
-        out.push([0.25 * p[0] + 0.75 * q[0], 0.25 * p[1] + 0.75 * q[1]]);
-      }
-      pts = out;
-    }
-    return pts;
-  }
-
-  // mask -> SVG path "d" (evenodd), smoothed
-  function maskToPath(mask, w, h, opts) {
+  // signed field (inside > 0) -> SVG path "d" (evenodd) made of smooth quadratic curves
+  function fieldToPath(field, w, h, opts) {
     opts = opts || {};
-    const W = w + 2, H = h + 2;
-    const v = new Float64Array(W * H);
+    const W = w + 2, H = h + 2, v = new Float32Array(W * H).fill(-1);
     let any = false;
-    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (mask[y * w + x]) { v[(y + 1) * W + x + 1] = 1; any = true; }
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const f = field[y * w + x]; v[(y + 1) * W + x + 1] = f; if (f > 0) any = true;
+    }
     if (!any) return '';
-    for (let i = 0; i < (opts.blur ?? 1); i++) blur3(v, W, H);
-    const geo = global.d3.contours().size([W, H]).thresholds([0.5])(v)[0];
-    const minRing = opts.minRing ?? 6;
+    const geo = global.d3.contours().size([W, H]).thresholds([0])(v)[0];
+    const minRing = opts.minRing ?? 6, sigma = opts.sigma ?? 1.5;
     let d = '';
+    const f1 = n => n.toFixed(1);
     for (const poly of geo.coordinates) {
       for (const ring of poly) {
         let pts = ring.slice(0, -1).map(([x, y]) => [x - 1, y - 1]);
         if (pts.length < 3) continue;
-        // drop tiny rings
         let area = 0;
         for (let i = 0; i < pts.length; i++) { const p = pts[i], q = pts[(i + 1) % pts.length]; area += p[0] * q[1] - q[0] * p[1]; }
         if (Math.abs(area / 2) < minRing) continue;
-        pts = rdp(pts, opts.eps ?? 0.7);
+        pts = smoothRing(resample(pts, 0.5), sigma * 2);
+        // simplify as two open halves split at the point farthest from the start
+        let far = 0, fd = -1;
+        for (let i = 1; i < pts.length; i++) { const dd = (pts[i][0] - pts[0][0]) ** 2 + (pts[i][1] - pts[0][1]) ** 2; if (dd > fd) { fd = dd; far = i; } }
+        const eps = opts.eps ?? 0.25;
+        pts = rdp(pts.slice(0, far + 1), eps).concat(rdp(pts.slice(far).concat([pts[0]]), eps).slice(1, -1));
         if (pts.length < 3) continue;
-        pts = chaikin(pts, opts.smooth ?? 2);
-        d += 'M' + pts.map(p => p[0].toFixed(1) + ' ' + p[1].toFixed(1)).join('L') + 'Z';
+        // quadratic B-spline through midpoints: curves are C1-smooth, no corners
+        const n = pts.length, mid = i => { const p = pts[i % n], q = pts[(i + 1) % n]; return [(p[0] + q[0]) / 2, (p[1] + q[1]) / 2]; };
+        const m0 = mid(0);
+        d += 'M' + f1(m0[0]) + ' ' + f1(m0[1]);
+        for (let i = 1; i <= n; i++) { const c = pts[i % n], m = mid(i); d += 'Q' + f1(c[0]) + ' ' + f1(c[1]) + ' ' + f1(m[0]) + ' ' + f1(m[1]); }
+        d += 'Z';
       }
     }
     return d;
+  }
+
+  // binary mask -> path (used for cutting templates)
+  function maskToPath(mask, w, h, opts) {
+    opts = opts || {};
+    const v = new Float32Array(w * h);
+    for (let i = 0; i < v.length; i++) v[i] = mask[i] ? 1 : 0;
+    gauss(v, w, h, opts.blur ?? 1);
+    for (let i = 0; i < v.length; i++) v[i] -= 0.5;
+    return fieldToPath(v, w, h, opts);
   }
 
   // distance-to-edge per component, returns best label point per component
@@ -335,9 +450,14 @@
 
   // ---------- public API ----------
   const DETAIL = {
-    1: { r: 5, min: 0.008 }, 2: { r: 4, min: 0.004 }, 3: { r: 3, min: 0.002 },
-    4: { r: 2, min: 0.001 }, 5: { r: 1, min: 0.0004 }
+    // r: Kuwahara radius, min: smallest piece (share of patch area),
+    // shape: label-smoothing sigma (px), line: outline-smoothing sigma (px)
+    1: { r: 5, min: 0.008, shape: 3.2, line: 2.2 }, 2: { r: 4, min: 0.004, shape: 2.6, line: 1.8 },
+    3: { r: 3, min: 0.002, shape: 2.0, line: 1.5 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1 },
+    5: { r: 1, min: 0.0004, shape: 1.0, line: 0.8 }
   };
+
+  const SIMILAR_DE = 12; // Lab ΔE below which two block colours count as 'shading of one area'
 
   // Stage A (slow): smoothing + color clustering. Cache by (k, detail).
   function stageA(imageData, k, detail) {
@@ -374,6 +494,18 @@
       for (let i = 0; i < lab.length; i++) if (comp[i] === c) lab[i] = -1;
     }
     if ((settings.erased || []).length) mergeSmall(lab, w, h, minArea);
+    // Borders between similar colours (shading bands) are where noise makes the
+    // worst wobble, so straighten those hard; crisp, high-contrast edges are left alone.
+    const labC = A.baseColors.map(hexToLab);
+    const similar = (a, b) => {
+      if (a < 0 || b < 0) return false;
+      const p = labC[a], q = labC[b];
+      return Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]) < SIMILAR_DE;
+    };
+    lab = smoothLabels(lab, w, h, k, Math.max(4, 0.02 * Math.max(w, h)) * Math.max(0.75, cfg.shape / 2), similar);
+    // round off stair-steps and slivers everywhere, then re-absorb any crumbs that created
+    lab = smoothLabels(lab, w, h, k, cfg.shape);
+    mergeSmall(lab, w, h, minArea);
 
     const { comp, list } = components(lab, w, h);
     // layers ordered by area (largest = bottom)
@@ -389,9 +521,12 @@
       if (x < minx) minx = x; if (x > maxx) maxx = x; if (y < miny) miny = y; if (y > maxy) maxy = y;
     }
     const masks = order.map(L => { const m = new Uint8Array(w * h); for (let i = 0; i < lab.length; i++) if (lab[i] === L) m[i] = 1; return m; });
+    // light blur of the final labels gives sub-pixel boundaries shared by neighbours
+    const fields = labelFields(lab, w, h, k, 0.9), N = w * h;
+    const ring = { sigma: cfg.line, minRing: Math.max(6, minArea * 0.5) };
     const layers = order.map((L, idx) => ({
       label: L, index: idx, area: areas.get(L) / total,
-      path: maskToPath(masks[idx], w, h, { blur: 1 })
+      path: fieldToPath(marginField(fields, l => l === L, N), w, h, ring)
     }));
     const pts = labelPoints(comp, list, w, h);
     const numbers = [];
@@ -403,7 +538,7 @@
     }
     return {
       w, h, lab, comp, layers, masks, numbers, sil,
-      silPath: maskToPath(sil, w, h, { blur: 2 }),
+      silPath: fieldToPath(marginField(fields, l => l >= 0, N), w, h, ring),
       bbox: maxx < 0 ? { x: 0, y: 0, w, h } : { x: minx, y: miny, w: maxx - minx + 1, h: maxy - miny + 1 }
     };
   }
@@ -418,10 +553,10 @@
       const dil = dilate(masks[i], w, h, allowPx);
       const t = new Uint8Array(w * h);
       for (let p = 0; p < t.length; p++) t[p] = masks[i][p] || (dil[p] && upper[p]) ? 1 : 0;
-      out[i] = maskToPath(t, w, h, { blur: 1 });
+      out[i] = maskToPath(t, w, h, { blur: 1, sigma: 1.5 });
       for (let p = 0; p < t.length; p++) if (masks[i][p]) upper[p] = 1;
     }
-    const backing = maskToPath(dilate(sil, w, h, Math.max(2, allowPx * 2)), w, h, { blur: 2 });
+    const backing = maskToPath(dilate(sil, w, h, Math.max(2, allowPx * 2)), w, h, { blur: 2, sigma: 2 });
     return { pieces: out, backing };
   }
 
