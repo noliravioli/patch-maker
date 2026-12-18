@@ -1,0 +1,663 @@
+/* Patch Maker app UI */
+(function () {
+  'use strict';
+  const $ = s => document.querySelector(s);
+  const $$ = s => [...document.querySelectorAll(s)];
+  const nextFrame = () => new Promise(r => requestAnimationFrame(() => setTimeout(r, 16)));
+  const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
+
+  const DEFAULTS = {
+    k: 6, detail: 3, widthIn: 5, lineMm: 1.2, style: 'light',
+    allowance: 0.125, mirror: false, merges: [], colors: {}, erased: []
+  };
+  const WORK_MAX = 640;
+
+  // ---------- storage (IndexedDB) ----------
+  const DB = {
+    db: null,
+    open() {
+      return new Promise((res, rej) => {
+        const r = indexedDB.open('patchmaker', 1);
+        r.onupgradeneeded = () => r.result.createObjectStore('patches', { keyPath: 'id' });
+        r.onsuccess = () => { this.db = r.result; res(); };
+        r.onerror = () => rej(r.error);
+      });
+    },
+    store(mode) { return this.db.transaction('patches', mode).objectStore('patches'); },
+    req(r) { return new Promise((res, rej) => { r.onsuccess = () => res(r.result); r.onerror = () => rej(r.error); }); },
+    all() { return this.req(this.store('readonly').getAll()); },
+    get(id) { return this.req(this.store('readonly').get(id)); },
+    put(p) { return this.req(this.store('readwrite').put(p)); },
+    del(id) { return this.req(this.store('readwrite').delete(id)); }
+  };
+  // Blobs are stored as {buf, type} for best iOS compatibility
+  const pack = async b => b ? { buf: await b.arrayBuffer(), type: b.type } : null;
+  const unpack = o => o ? new Blob([o.buf], { type: o.type }) : null;
+
+  // ---------- state ----------
+  const S = {
+    patch: null,      // {id,name,created,updated,src,orig,thumb,settings}
+    work: null,       // ImageData at working size
+    A: null, Akey: '',
+    B: null,
+    mode: 'pick',
+    selected: -1,
+    tab: 'size'
+  };
+  const set = () => S.patch.settings;
+
+  // ---------- screens ----------
+  function show(id) {
+    $$('.screen').forEach(s => s.classList.toggle('active', s.id === id));
+    window.scrollTo(0, 0);
+  }
+  function busy(on, text) {
+    $('#busy').classList.toggle('on', !!on);
+    if (text) $('#busyText').textContent = text;
+  }
+  let toastT;
+  function toast(msg) {
+    const t = $('#toast'); t.textContent = msg; t.classList.add('on');
+    clearTimeout(toastT); toastT = setTimeout(() => t.classList.remove('on'), 2600);
+  }
+
+  // ---------- HOME ----------
+  async function renderHome() {
+    const list = (await DB.all()).sort((a, b) => b.updated - a.updated);
+    $('#emptyMsg').hidden = list.length > 0;
+    $('#savedGrid').innerHTML = list.map(p => `
+      <div class="card" data-id="${p.id}">
+        <div class="thumb">${p.thumb ? `<img src="${p.thumb}" alt="">` : ''}</div>
+        <div class="meta"><b>${esc(p.name)}</b><span>${new Date(p.updated).toLocaleDateString()}</span></div>
+        <button class="del" data-del="${p.id}" aria-label="Delete">✕</button>
+      </div>`).join('');
+  }
+  $('#savedGrid').addEventListener('click', async e => {
+    const del = e.target.closest('[data-del]');
+    if (del) {
+      e.stopPropagation();
+      if (confirm('Delete this patch?')) { await DB.del(del.dataset.del); renderHome(); }
+      return;
+    }
+    const card = e.target.closest('.card');
+    if (card) openPatch(await DB.get(card.dataset.id));
+  });
+
+  $('#fileInput').addEventListener('change', async e => {
+    const f = e.target.files[0]; e.target.value = '';
+    if (!f) return;
+    startCrop(f, null);
+  });
+
+  // ---------- CROP ----------
+  const C = { img: null, rect: null, scale: 1, ox: 0, oy: 0, file: null, existing: null };
+  function loadImage(blob) {
+    return new Promise((res, rej) => {
+      const url = URL.createObjectURL(blob), img = new Image();
+      img.onload = () => { res(img); setTimeout(() => URL.revokeObjectURL(url), 1000); };
+      img.onerror = () => rej(new Error('Could not open that image'));
+      img.src = url;
+    });
+  }
+  async function startCrop(blob, existing) {
+    try { C.img = await loadImage(blob); } catch (err) { alert(err.message); return; }
+    C.file = blob; C.existing = existing;
+    const { naturalWidth: w, naturalHeight: h } = C.img;
+    C.rect = { x: w * 0.05, y: h * 0.05, w: w * 0.9, h: h * 0.9 };
+    show('crop');
+    await nextFrame();
+    layoutCrop();
+  }
+  function layoutCrop() {
+    const stage = $('#cropStage'), cv = $('#cropCanvas');
+    const sw = stage.clientWidth, sh = stage.clientHeight;
+    const { naturalWidth: w, naturalHeight: h } = C.img;
+    C.scale = Math.min(sw / w, sh / h);
+    const dw = w * C.scale, dh = h * C.scale;
+    C.ox = (sw - dw) / 2; C.oy = (sh - dh) / 2;
+    const dpr = window.devicePixelRatio || 1;
+    cv.width = dw * dpr; cv.height = dh * dpr;
+    cv.style.width = dw + 'px'; cv.style.height = dh + 'px';
+    cv.style.left = C.ox + 'px'; cv.style.top = C.oy + 'px';
+    cv.getContext('2d').drawImage(C.img, 0, 0, cv.width, cv.height);
+    drawCropBox();
+  }
+  function drawCropBox() {
+    const b = $('#cropBox'), r = C.rect;
+    b.style.left = C.ox + r.x * C.scale + 'px';
+    b.style.top = C.oy + r.y * C.scale + 'px';
+    b.style.width = r.w * C.scale + 'px';
+    b.style.height = r.h * C.scale + 'px';
+  }
+  (function cropDrag() {
+    const box = $('#cropBox');
+    let drag = null;
+    box.addEventListener('pointerdown', e => {
+      e.preventDefault();
+      box.setPointerCapture(e.pointerId);
+      const h = e.target.classList.contains('h') ? [...e.target.classList].find(c => c.length === 2) : 'move';
+      drag = { h, sx: e.clientX, sy: e.clientY, r: { ...C.rect } };
+    });
+    box.addEventListener('pointermove', e => {
+      if (!drag) return;
+      const dx = (e.clientX - drag.sx) / C.scale, dy = (e.clientY - drag.sy) / C.scale;
+      const W = C.img.naturalWidth, H = C.img.naturalHeight, min = 40 / C.scale;
+      let { x, y, w, h } = drag.r;
+      if (drag.h === 'move') {
+        x = Math.max(0, Math.min(W - w, x + dx)); y = Math.max(0, Math.min(H - h, y + dy));
+      } else {
+        if (drag.h.includes('w')) { const nx = Math.max(0, Math.min(x + w - min, x + dx)); w += x - nx; x = nx; }
+        if (drag.h.includes('e')) { w = Math.max(min, Math.min(W - x, w + dx)); }
+        if (drag.h.includes('n')) { const ny = Math.max(0, Math.min(y + h - min, y + dy)); h += y - ny; y = ny; }
+        if (drag.h.includes('s')) { h = Math.max(min, Math.min(H - y, h + dy)); }
+      }
+      C.rect = { x, y, w, h };
+      drawCropBox();
+    });
+    const end = () => { drag = null; };
+    box.addEventListener('pointerup', end);
+    box.addEventListener('pointercancel', end);
+  })();
+  window.addEventListener('resize', () => { if ($('#crop').classList.contains('active')) layoutCrop(); });
+  $('#cropCancel').addEventListener('click', () => {
+    if (C.existing) show('editor'); else show('home');
+  });
+  $('#cropDone').addEventListener('click', async () => {
+    const r = C.rect, max = 1400;
+    const s = Math.min(1, max / Math.max(r.w, r.h));
+    const cv = document.createElement('canvas');
+    cv.width = Math.round(r.w * s); cv.height = Math.round(r.h * s);
+    cv.getContext('2d').drawImage(C.img, r.x, r.y, r.w, r.h, 0, 0, cv.width, cv.height);
+    const blob = await new Promise(res => cv.toBlob(res, 'image/png'));
+    if (C.existing) {
+      const p = C.existing;
+      p.src = blob; p.orig = null;
+      p.settings.erased = []; p.settings.merges = []; p.settings.colors = {};
+      openPatch(p, true);
+    } else {
+      const n = (await DB.all()).length + 1;
+      const p = {
+        id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
+        name: 'Patch ' + n, created: Date.now(), updated: Date.now(),
+        src: blob, orig: null, thumb: '', settings: JSON.parse(JSON.stringify(DEFAULTS))
+      };
+      openPatch(p, true);
+    }
+  });
+
+  // ---------- EDITOR ----------
+  async function openPatch(p, fresh) {
+    if (!fresh) { p = { ...p, src: unpack(p.src), orig: unpack(p.orig) }; }
+    p.settings = Object.assign(JSON.parse(JSON.stringify(DEFAULTS)), p.settings || {});
+    S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1;
+    $('#patchName').value = p.name;
+    show('editor');
+    syncControls();
+    busy(true, 'Opening photo…');
+    await nextFrame();
+    await loadWork();
+    await compute(true);
+    if (fresh) save(true);
+  }
+
+  async function loadWork() {
+    const img = await loadImage(S.patch.src);
+    const s = Math.min(1, WORK_MAX / Math.max(img.naturalWidth, img.naturalHeight));
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(8, Math.round(img.naturalWidth * s));
+    cv.height = Math.max(8, Math.round(img.naturalHeight * s));
+    const ctx = cv.getContext('2d', { willReadFrequently: true });
+    ctx.drawImage(img, 0, 0, cv.width, cv.height);
+    S.work = ctx.getImageData(0, 0, cv.width, cv.height);
+    $('#restorePhoto').hidden = !S.patch.orig;
+  }
+
+  async function compute(full) {
+    const st = set();
+    const key = st.k + '|' + st.detail;
+    busy(true, key !== S.Akey || full ? 'Finding colors…' : 'Updating shapes…');
+    await nextFrame();
+    try {
+      if (full || key !== S.Akey || !S.A) { S.A = PatchPipeline.stageA(S.work, st.k, st.detail); S.Akey = key; }
+      busy(true, 'Tracing outlines…'); await nextFrame();
+      S.B = PatchPipeline.stageB(S.A, st);
+      S.selected = -1;
+      render();
+    } catch (err) {
+      console.error(err); toast('Something went wrong: ' + err.message);
+    }
+    busy(false);
+  }
+
+  // geometry helpers
+  function geo() {
+    const B = S.B, st = set();
+    const pxPerIn = B.bbox.w / st.widthIn;
+    const lw = st.lineMm / 25.4 * pxPerIn;
+    const m = lw * 2 + 2;
+    return {
+      pxPerIn, lw,
+      vb: { x: B.bbox.x - m, y: B.bbox.y - m, w: B.bbox.w + 2 * m, h: B.bbox.h + 2 * m },
+      wIn: st.widthIn, hIn: B.bbox.h / pxPerIn
+    };
+  }
+  const colorOf = layer => set().colors[layer.label] || S.A.baseColors[layer.label] || '#999';
+
+  function designSVG(opts) {
+    opts = Object.assign({ fills: true, lines: true, numbers: false, dark: false, physical: false, maxIn: null, highlight: -1 }, opts);
+    const B = S.B, g = geo(), vb = g.vb;
+    const line = opts.dark ? '#ffffff' : '#1d1b18';
+    let body = '';
+    if (opts.dark) body += `<rect x="${vb.x}" y="${vb.y}" width="${vb.w}" height="${vb.h}" fill="#2a2830"/>`;
+    if (opts.fills && B.layers.length) {
+      body += `<path d="${B.silPath}" fill="${colorOf(B.layers[0])}"/>`;
+      for (let i = 1; i < B.layers.length; i++) body += `<path d="${B.layers[i].path}" fill="${colorOf(B.layers[i])}" fill-rule="evenodd"/>`;
+    } else if (!opts.dark) {
+      body += `<path d="${B.silPath}" fill="#fff"/>`;
+    }
+    if (opts.lines) {
+      body += `<g fill="none" stroke="${line}" stroke-width="${g.lw.toFixed(2)}" stroke-linejoin="round" stroke-linecap="round">`;
+      for (const l of B.layers) body += `<path d="${l.path}"/>`;
+      body += `<path d="${B.silPath}" stroke-width="${(g.lw * 1.8).toFixed(2)}"/></g>`;
+    }
+    if (opts.highlight >= 0 && B.layers[opts.highlight]) {
+      body += `<path class="hl" d="${B.layers[opts.highlight].path}" fill="none" stroke="#e8553d" stroke-width="${Math.max(2, g.lw * 1.4).toFixed(2)}" stroke-dasharray="${(g.lw * 3).toFixed(1)} ${(g.lw * 2).toFixed(1)}"/>`;
+    }
+    if (opts.numbers) body += numbersSVG(g, opts.dark);
+    let size = '';
+    if (opts.physical) {
+      let wi = vb.w / g.pxPerIn, hi = vb.h / g.pxPerIn;
+      if (opts.maxIn) { const f = Math.min(1, opts.maxIn[0] / wi, opts.maxIn[1] / hi); wi *= f; hi *= f; }
+      size = `width="${wi.toFixed(3)}in" height="${hi.toFixed(3)}in"`;
+    }
+    return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" ${size} preserveAspectRatio="xMidYMid meet">${body}</svg>`;
+  }
+
+  function numbersSVG(g, dark) {
+    const fs = Math.max(6, 0.16 * g.pxPerIn);
+    let out = '';
+    const seen = new Map();
+    for (const n of S.B.numbers) {
+      if (n.r < fs * 0.55) continue;
+      out += `<g><circle cx="${n.x}" cy="${n.y}" r="${(fs * 0.62).toFixed(1)}" fill="${dark ? '#2a2830' : '#fff'}" stroke="${dark ? '#fff' : '#1d1b18'}" stroke-width="${(fs * 0.08).toFixed(2)}"/>` +
+        `<text x="${n.x}" y="${n.y}" font-size="${fs.toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system,Helvetica,Arial,sans-serif" font-weight="700" fill="${dark ? '#fff' : '#1d1b18'}">${n.layer + 1}</text></g>`;
+      seen.set(n.layer, true);
+    }
+    return out;
+  }
+
+  function render() {
+    if (!S.B) return;
+    const st = set();
+    $('#stage').innerHTML = designSVG({ dark: st.style === 'dark', highlight: S.selected });
+    $('#stageWrap').classList.toggle('dark', st.style === 'dark');
+    const g = geo();
+    $('#sizeBadge').textContent = `${g.wIn.toFixed(2)}″ × ${g.hIn.toFixed(2)}″`;
+    syncSize();
+    renderColors();
+  }
+
+  function syncSize() {
+    const g = geo();
+    if (document.activeElement !== $('#wIn')) $('#wIn').value = g.wIn.toFixed(2);
+    if (document.activeElement !== $('#hIn')) $('#hIn').value = g.hIn.toFixed(2);
+    $('#sizeSlider').value = set().widthIn;
+    $('#cmText').textContent = `${(g.wIn * 2.54).toFixed(1)} × ${(g.hIn * 2.54).toFixed(1)} cm`;
+  }
+
+  function syncControls() {
+    const st = set();
+    $('#kIn').value = st.k; $('#kOut').textContent = st.k;
+    $('#detailIn').value = st.detail; $('#detailOut').textContent = ['', 'Simple', 'Low', 'Medium', 'High', 'Max'][st.detail];
+    $('#lineMm').value = st.lineMm; $('#lineOut').textContent = st.lineMm.toFixed(1) + ' mm';
+    $('#allowance').value = String(st.allowance);
+    $('#mirror').checked = !!st.mirror;
+  }
+
+  function renderColors() {
+    const B = S.B;
+    $('#colorList').innerHTML = B.layers.map((l, i) => {
+      const c = colorOf(l);
+      const others = B.layers.filter(o => o !== l).map(o => `<option value="${o.label}">into piece ${B.layers.indexOf(o) + 1}</option>`).join('');
+      return `<div class="crow${S.selected === i ? ' sel' : ''}" data-i="${i}">
+        <label class="sw" style="background:${c}"><input type="color" value="${c}" data-label="${l.label}" aria-label="Color for piece ${i + 1}"></label>
+        <div class="cinfo"><b>Piece ${i + 1}${i === 0 ? ' · base' : ''}</b><span>${c.toUpperCase()} · ${(l.area * 100).toFixed(0)}%</span></div>
+        <select data-merge="${l.label}" aria-label="Merge piece ${i + 1}"><option value="">Merge…</option>${others}</select>
+      </div>`;
+    }).join('');
+  }
+  $('#colorList').addEventListener('input', e => {
+    const inp = e.target.closest('input[type=color]'); if (!inp) return;
+    set().colors[inp.dataset.label] = inp.value;
+    inp.parentElement.style.background = inp.value;
+    $('#stage').innerHTML = designSVG({ dark: set().style === 'dark', highlight: S.selected });
+    save();
+  });
+  $('#colorList').addEventListener('change', e => {
+    const inp = e.target.closest('input[type=color]');
+    if (inp) { renderColors(); return; }
+    const sel = e.target.closest('select[data-merge]'); if (!sel || sel.value === '') return;
+    const from = +sel.dataset.merge, to = +sel.value;
+    set().merges.push([from, to]);
+    delete set().colors[from];
+    compute(false); save();
+  });
+  $('#colorList').addEventListener('click', e => {
+    const row = e.target.closest('.crow');
+    if (!row || e.target.closest('select,input')) return;
+    S.selected = S.selected === +row.dataset.i ? -1 : +row.dataset.i;
+    render();
+  });
+  $('#resetColors').addEventListener('click', () => { set().colors = {}; set().merges = []; compute(false); save(); });
+
+  // tap on design
+  (function stageTap() {
+    const stage = $('#stage');
+    let down = null;
+    stage.addEventListener('pointerdown', e => { down = { x: e.clientX, y: e.clientY }; });
+    stage.addEventListener('pointerup', e => {
+      if (!down || !S.B) return;
+      const moved = Math.hypot(e.clientX - down.x, e.clientY - down.y); down = null;
+      if (moved > 10) return;
+      const svg = stage.querySelector('svg'); if (!svg) return;
+      const pt = svg.createSVGPoint(); pt.x = e.clientX; pt.y = e.clientY;
+      const p = pt.matrixTransform(svg.getScreenCTM().inverse());
+      const x = Math.floor(p.x), y = Math.floor(p.y), B = S.B;
+      if (x < 0 || y < 0 || x >= B.w || y >= B.h) return;
+      const L = B.lab[y * B.w + x];
+      if (S.mode === 'erase') {
+        if (L < 0) { toast('That spot is already empty'); return; }
+        set().erased.push([x / (B.w - 1), y / (B.h - 1)]);
+        compute(false); save();
+      } else {
+        const i = B.layers.findIndex(l => l.label === L);
+        S.selected = i;
+        render();
+        if (i >= 0) {
+          switchTab('colors');
+          const row = $(`.crow[data-i="${i}"]`); row && row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
+        }
+      }
+    });
+  })();
+
+  $$('.seg button').forEach(b => b.addEventListener('click', () => {
+    S.mode = b.dataset.mode;
+    $$('.seg button').forEach(x => x.classList.toggle('on', x === b));
+    $('#stageWrap').classList.toggle('erasing', S.mode === 'erase');
+  }));
+  $('#undoErase').addEventListener('click', () => {
+    if (!set().erased.length) { toast('Nothing to undo'); return; }
+    set().erased.pop(); compute(false); save();
+  });
+
+  function switchTab(t) {
+    S.tab = t;
+    $$('.tabs button').forEach(b => b.classList.toggle('on', b.dataset.tab === t));
+    $$('.panel').forEach(p => p.classList.toggle('on', p.dataset.panel === t));
+  }
+  $$('.tabs button').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+
+  // size
+  function setWidth(w) {
+    w = Math.max(1, Math.min(24, w));
+    set().widthIn = Math.round(w * 100) / 100;
+    render(); save();
+  }
+  $('#wIn').addEventListener('change', e => { const v = parseFloat(e.target.value); if (v > 0) setWidth(v); });
+  $('#hIn').addEventListener('change', e => {
+    const v = parseFloat(e.target.value); if (!(v > 0)) return;
+    setWidth(v * S.B.bbox.w / S.B.bbox.h);
+  });
+  $('#sizeSlider').addEventListener('input', e => setWidth(parseFloat(e.target.value)));
+  $('#sizeChips').addEventListener('click', e => {
+    const b = e.target.closest('[data-long]'); if (!b) return;
+    const L = +b.dataset.long, bb = S.B.bbox;
+    setWidth(bb.w >= bb.h ? L : L * bb.w / bb.h);
+  });
+  $('#lineMm').addEventListener('input', e => {
+    set().lineMm = parseFloat(e.target.value);
+    $('#lineOut').textContent = set().lineMm.toFixed(1) + ' mm';
+    render(); save();
+  });
+
+  // shape
+  let shapeT;
+  $('#kIn').addEventListener('input', e => { $('#kOut').textContent = e.target.value; });
+  $('#kIn').addEventListener('change', e => {
+    set().k = +e.target.value; set().merges = []; set().colors = {};
+    clearTimeout(shapeT); shapeT = setTimeout(() => { compute(false); save(); }, 50);
+  });
+  $('#detailIn').addEventListener('input', e => { $('#detailOut').textContent = ['', 'Simple', 'Low', 'Medium', 'High', 'Max'][+e.target.value]; });
+  $('#detailIn').addEventListener('change', e => {
+    set().detail = +e.target.value;
+    clearTimeout(shapeT); shapeT = setTimeout(() => { compute(false); save(); }, 50);
+  });
+  $('#styleToggle').addEventListener('click', () => {
+    set().style = set().style === 'dark' ? 'light' : 'dark'; render(); save();
+  });
+  $('#patchName').addEventListener('input', e => { S.patch.name = e.target.value || 'Untitled patch'; save(); });
+  $('#recrop').addEventListener('click', () => startCrop(S.patch.orig || S.patch.src, S.patch));
+  $('#edBack').addEventListener('click', async () => { await save(true); show('home'); renderHome(); });
+
+  // AI background removal (downloads model once from CDN)
+  $('#aiBg').addEventListener('click', async () => {
+    busy(true, 'Loading background remover…');
+    try {
+      const mod = await import('https://cdn.jsdelivr.net/npm/@imgly/background-removal@1.7.0/+esm');
+      const out = await mod.removeBackground(S.patch.src, {
+        output: { format: 'image/png' },
+        progress: (key, cur, tot) => { if (tot) busy(true, `Downloading model… ${Math.round(cur / tot * 100)}%`); }
+      });
+      busy(true, 'Removing background…');
+      S.patch.orig = S.patch.orig || S.patch.src;
+      S.patch.src = out;
+      set().erased = [];
+      await loadWork(); await compute(true); save();
+      toast('Background removed');
+    } catch (err) {
+      console.error(err); busy(false);
+      toast('Background removal failed. Try “Tap: Erase piece” instead.');
+    }
+  });
+  $('#restorePhoto').addEventListener('click', async () => {
+    if (!S.patch.orig) return;
+    S.patch.src = S.patch.orig; S.patch.orig = null;
+    await loadWork(); await compute(true); save();
+  });
+
+  // ---------- saving ----------
+  let saveT;
+  function save(now) {
+    clearTimeout(saveT);
+    const run = async () => {
+      if (!S.patch || !S.B) return;
+      S.patch.updated = Date.now();
+      try { S.patch.thumb = (await renderCanvas(240, {})).toDataURL('image/png'); } catch (e) { /* ignore */ }
+      const p = S.patch;
+      await DB.put({
+        id: p.id, name: p.name, created: p.created, updated: p.updated, thumb: p.thumb,
+        settings: p.settings, src: await pack(p.src), orig: await pack(p.orig)
+      });
+    };
+    if (now) return run();
+    saveT = setTimeout(run, 700);
+  }
+
+  // ---------- canvas rendering (PNG / PSD / thumbs) ----------
+  function canvasFor(maxPx, scaleOverride) {
+    const g = geo();
+    const sc = scaleOverride || maxPx / Math.max(g.vb.w, g.vb.h);
+    const cv = document.createElement('canvas');
+    cv.width = Math.max(1, Math.round(g.vb.w * sc)); cv.height = Math.max(1, Math.round(g.vb.h * sc));
+    const ctx = cv.getContext('2d');
+    ctx.setTransform(sc, 0, 0, sc, -g.vb.x * sc, -g.vb.y * sc);
+    return { cv, ctx, g };
+  }
+  function paint(ctx, g, { fills = true, lines = true, dark = false, bg = true, only = null }) {
+    const B = S.B, vb = g.vb;
+    if (bg) { ctx.fillStyle = dark ? '#2a2830' : '#ffffff'; ctx.fillRect(vb.x, vb.y, vb.w, vb.h); }
+    if (fills) {
+      B.layers.forEach((l, i) => {
+        if (only !== null && only !== i) return;
+        ctx.fillStyle = colorOf(l);
+        ctx.fill(new Path2D(i === 0 ? B.silPath : l.path), 'evenodd');
+      });
+    }
+    if (lines) {
+      ctx.strokeStyle = dark ? '#ffffff' : '#1d1b18';
+      ctx.lineJoin = 'round'; ctx.lineCap = 'round';
+      ctx.lineWidth = g.lw;
+      for (const l of B.layers) ctx.stroke(new Path2D(l.path));
+      ctx.lineWidth = g.lw * 1.8;
+      ctx.stroke(new Path2D(B.silPath));
+    }
+  }
+  async function renderCanvas(maxPx, opts) {
+    const { cv, ctx, g } = canvasFor(maxPx);
+    paint(ctx, g, Object.assign({ dark: set().style === 'dark' }, opts));
+    return cv;
+  }
+  function printScale() {
+    // 300 dpi, capped for iPhone memory
+    const g = geo();
+    let sc = 300 / g.pxPerIn;
+    const maxSide = 3600;
+    if (Math.max(g.vb.w, g.vb.h) * sc > maxSide) sc = maxSide / Math.max(g.vb.w, g.vb.h);
+    return sc;
+  }
+  const fname = ext => (S.patch.name || 'patch').replace(/[^\w\- ]+/g, '').trim().replace(/\s+/g, '-') + '.' + ext;
+
+  async function shareOrDownload(blob, filename) {
+    const file = new File([blob], filename, { type: blob.type || 'application/octet-stream' });
+    if (navigator.canShare && navigator.canShare({ files: [file] })) {
+      try { await navigator.share({ files: [file], title: filename }); return; }
+      catch (e) { if (e.name === 'AbortError') return; }
+    }
+    const a = document.createElement('a');
+    a.href = URL.createObjectURL(blob); a.download = filename;
+    document.body.appendChild(a); a.click();
+    setTimeout(() => { URL.revokeObjectURL(a.href); a.remove(); }, 4000);
+  }
+
+  $('#pngBtn').addEventListener('click', async () => {
+    busy(true, 'Making PNG…'); await nextFrame();
+    const { cv, ctx, g } = canvasFor(0, printScale());
+    paint(ctx, g, { dark: set().style === 'dark' });
+    const blob = await new Promise(r => cv.toBlob(r, 'image/png'));
+    busy(false);
+    shareOrDownload(blob, fname('png'));
+  });
+  $('#svgBtn').addEventListener('click', () => {
+    const svg = designSVG({ dark: set().style === 'dark', physical: true });
+    shareOrDownload(new Blob([svg], { type: 'image/svg+xml' }), fname('svg'));
+  });
+
+  function loadScript(src) {
+    return new Promise((res, rej) => {
+      if ([...document.scripts].some(s => s.src.endsWith(src))) return res();
+      const s = document.createElement('script'); s.src = src; s.onload = res; s.onerror = () => rej(new Error('load ' + src));
+      document.head.appendChild(s);
+    });
+  }
+  $('#psdBtn').addEventListener('click', async () => {
+    busy(true, 'Building layers…'); await nextFrame();
+    try {
+      await loadScript('vendor/ag-psd.min.js');
+      const sc = printScale(), dark = set().style === 'dark';
+      const mk = opts => { const { cv, ctx, g } = canvasFor(0, sc); paint(ctx, g, opts); return cv; };
+      const B = S.B;
+      const children = [{ name: 'Background', canvas: mk({ fills: false, lines: false, dark, bg: true }) }];
+      B.layers.forEach((l, i) => children.push({
+        name: `Piece ${i + 1} ${colorOf(l).toUpperCase()}`,
+        canvas: mk({ only: i, lines: false, bg: false })
+      }));
+      children.push({ name: 'Outline', canvas: mk({ fills: false, lines: true, dark, bg: false }) });
+      const comp = mk({ dark });
+      const buf = window.agPsd.writePsd({ width: comp.width, height: comp.height, canvas: comp, children });
+      busy(false);
+      await shareOrDownload(new Blob([buf], { type: 'image/vnd.adobe.photoshop' }), fname('psd'));
+      toast('Tip: in the share sheet choose Procreate, or “Save to Files”.');
+    } catch (err) {
+      console.error(err); busy(false); toast('PSD export failed: ' + err.message);
+    }
+  });
+
+  $('#allowance').addEventListener('change', e => { set().allowance = parseFloat(e.target.value); save(); });
+  $('#mirror').addEventListener('change', e => { set().mirror = e.target.checked; save(); });
+
+  // ---------- print sheets ----------
+  $('#printBtn').addEventListener('click', async () => {
+    busy(true, 'Making templates…'); await nextFrame();
+    try { buildPrint(); } catch (err) { console.error(err); busy(false); toast('Print failed: ' + err.message); return; }
+    busy(false);
+    await nextFrame();
+    window.print();
+  });
+
+  function buildPrint() {
+    const B = S.B, st = set(), g = geo(), vb = g.vb;
+    const MAX = [7.5, 8.6]; // printable area on Letter (inches), leaving room for headers
+    const wi = vb.w / g.pxPerIn, hi = vb.h / g.pxPerIn;
+    const fit = Math.min(1, MAX[0] / wi, MAX[1] / hi);
+    const scaledNote = fit < 1
+      ? `<p class="warn">Too big for one page, so this is shrunk to ${Math.round(fit * 100)}%. Use a smaller patch size for true-size templates.</p>` : '';
+    const dims = `${g.wIn.toFixed(2)}″ × ${g.hIn.toFixed(2)}″ (${(g.wIn * 2.54).toFixed(1)} × ${(g.hIn * 2.54).toFixed(1)} cm)`;
+    const sizeAttr = `width="${(wi * fit).toFixed(3)}in" height="${(hi * fit).toFixed(3)}in"`;
+    const vbAttr = `viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}"`;
+    const mirrorT = st.mirror ? `transform="translate(${2 * vb.x + vb.w} 0) scale(-1 1)"` : '';
+    const lwThin = Math.max(0.6, 0.012 * g.pxPerIn);
+    const allowPx = Math.round(st.allowance * g.pxPerIn);
+    const T = PatchPipeline.templates(B, allowPx);
+    const name = esc(S.patch.name);
+    const testSquare = '<div class="test-sq"><div></div><span>1″ test square. Measure it after printing.</span></div>';
+
+    const key = B.layers.map((l, i) => `<li><i style="background:${colorOf(l)}"></i><b>${i + 1}</b> ${colorOf(l).toUpperCase()}${i === 0 ? ' (base)' : ''}</li>`).join('');
+
+    let html = `<div class="page">
+      <header><h1>${name}</h1><p>Finished size ${dims} · ${B.layers.length} fabrics</p></header>
+      ${testSquare}${scaledNote}
+      <div class="art">${designSVG({ physical: true, maxIn: MAX })}</div>
+      <ol class="key">${key}</ol>
+    </div>`;
+
+    html += `<div class="page">
+      <header><h1>${name}: placement guide</h1><p>Numbers show which piece goes where. Lay pieces in order: 1 first, ${B.layers.length} last.</p></header>
+      ${scaledNote}
+      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}>${designSVG({ fills: false, numbers: true }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg></div>
+    </div>`;
+
+    B.layers.forEach((l, i) => {
+      const c = colorOf(l);
+      html += `<div class="page">
+        <header><h1><i class="sw" style="background:${c}"></i>Piece ${i + 1} of ${B.layers.length} · ${c.toUpperCase()}</h1>
+        <p>${i === 0 ? 'Base piece, laid down first. ' : ''}Solid line = cut. Dashed line = finished edge.${st.mirror ? ' <b>MIRRORED</b> for fusible web.' : ''}</p></header>
+        ${scaledNote}
+        <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
+          <path d="${i === 0 ? B.silPath : l.path}" fill="${c}" fill-opacity="0.22" fill-rule="evenodd" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
+          <path d="${T.pieces[i]}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}" fill-rule="evenodd"/>
+        </g></svg></div>
+      </div>`;
+    });
+
+    html += `<div class="page">
+      <header><h1>Backing / stabilizer</h1><p>Cut 1 from felt, stabilizer or backing fabric. It is cut larger, so trim it to the finished outline (dashed) after stitching.</p></header>
+      ${scaledNote}
+      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
+        <path d="${B.silPath}" fill="none" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
+        <path d="${T.backing}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}"/>
+      </g></svg></div>
+    </div>`;
+    $('#print').innerHTML = html;
+  }
+
+  // ---------- boot ----------
+  async function boot() {
+    try { await DB.open(); } catch (e) { toast('Storage unavailable: patches will not be saved'); }
+    renderHome();
+    if ('serviceWorker' in navigator && (location.protocol === 'https:' || location.hostname === 'localhost')) {
+      navigator.serviceWorker.register('sw.js').catch(() => {});
+    }
+  }
+  boot();
+})();

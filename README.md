@@ -1,1 +1,20 @@
-# patch-maker
+# Patch Maker
+
+Photo → outline → color blocks → appliqué templates. Static web app (PWA) that runs fully on-device on iPhone/iPad. No build step, no server, no AI tokens.
+
+## Run locally
+```
+python3 -m http.server 8000
+```
+Then open http://localhost:8000.
+
+## Structure
+- `index.html`: screens (Home, Crop, Editor)
+- `js/pipeline.js`: image → regions → vector paths (Kuwahara smoothing, k-means in Lab, cleanup, d3-contour tracing, appliqué templates)
+- `js/app.js`: UI, IndexedDB saves, crop, editor, export (Print/PDF, PSD for Procreate, PNG, SVG)
+- `css/app.css`: styles + print layout
+- `sw.js`: offline cache (bump `VERSION` when files change)
+- `vendor/`: d3-array, d3-contour, ag-psd
+
+## Deploy
+GitHub Pages from the `main` branch root.

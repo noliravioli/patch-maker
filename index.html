@@ -1,0 +1,168 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width,initial-scale=1,viewport-fit=cover">
+<meta name="apple-mobile-web-app-capable" content="yes">
+<meta name="mobile-web-app-capable" content="yes">
+<meta name="apple-mobile-web-app-title" content="Patch Maker">
+<meta name="apple-mobile-web-app-status-bar-style" content="default">
+<meta name="theme-color" content="#f6f0e6">
+<title>Patch Maker</title>
+<link rel="manifest" href="manifest.webmanifest">
+<link rel="apple-touch-icon" href="icons/icon-180.png">
+<link rel="icon" href="icons/icon-192.png">
+<link rel="stylesheet" href="css/app.css">
+</head>
+<body>
+<div id="app">
+
+  <!-- HOME -->
+  <section id="home" class="screen active">
+    <header class="hero">
+      <div class="logo" aria-hidden="true"></div>
+      <h1>Patch Maker</h1>
+      <p>Photo → outline → color blocks → appliqué templates</p>
+    </header>
+    <label class="big-btn">
+      <span>＋ New patch from photo</span>
+      <input type="file" accept="image/*" id="fileInput" hidden>
+    </label>
+    <h2 class="section-title">Your patches</h2>
+    <div id="savedGrid" class="grid"></div>
+    <p id="emptyMsg" class="muted">No patches yet. Start with a clear photo, subject filling most of the frame.</p>
+  </section>
+
+  <!-- CROP -->
+  <section id="crop" class="screen">
+    <header class="bar">
+      <button id="cropCancel" class="ghost">Cancel</button>
+      <span class="bar-title">Crop</span>
+      <button id="cropDone" class="primary">Next</button>
+    </header>
+    <div id="cropStage">
+      <canvas id="cropCanvas"></canvas>
+      <div id="cropBox">
+        <i class="h nw"></i><i class="h ne"></i><i class="h sw"></i><i class="h se"></i>
+      </div>
+    </div>
+    <p class="hint">Drag the box to move it, or drag its corners to resize. Keep just your subject.</p>
+  </section>
+
+  <!-- EDITOR -->
+  <section id="editor" class="screen">
+    <header class="bar">
+      <button id="edBack" class="ghost">‹ Patches</button>
+      <input id="patchName" class="name-input" aria-label="Patch name">
+      <button id="styleToggle" class="ghost" title="Switch line style">◐</button>
+    </header>
+
+    <div class="ed-body">
+      <div id="stageWrap">
+        <div id="stage"></div>
+        <div id="sizeBadge"></div>
+        <div id="busy"><div class="spinner"></div><span id="busyText">Working…</span></div>
+        <div id="toast"></div>
+      </div>
+
+      <div class="ed-side">
+        <div class="tools">
+          <div class="seg" role="group" aria-label="Tap mode">
+            <button data-mode="pick" class="on">Tap: Select color</button>
+            <button data-mode="erase">Tap: Erase piece</button>
+          </div>
+          <button id="undoErase" class="ghost small">Undo erase</button>
+        </div>
+
+        <nav class="tabs">
+          <button data-tab="size" class="on">Size</button>
+          <button data-tab="shape">Shape</button>
+          <button data-tab="colors">Colors</button>
+          <button data-tab="export">Export</button>
+        </nav>
+
+        <div class="panel on" data-panel="size">
+          <div class="field">
+            <label>Patch size <small>(inches)</small></label>
+            <div class="wh">
+              <label class="num">W <input id="wIn" type="number" inputmode="decimal" step="0.25" min="1" max="24"></label>
+              <span>×</span>
+              <label class="num">H <input id="hIn" type="number" inputmode="decimal" step="0.25" min="1" max="24"></label>
+              <span id="cmText" class="muted"></span>
+            </div>
+            <input id="sizeSlider" type="range" min="1.5" max="12" step="0.25">
+            <div class="chips" id="sizeChips">
+              <button data-long="3">3″</button><button data-long="4">4″</button>
+              <button data-long="5">5″ (hand)</button><button data-long="6">6″</button><button data-long="8">8″</button>
+            </div>
+            <p class="muted small">Chips set the longest side.</p>
+          </div>
+          <div class="field">
+            <label>Outline thickness <output id="lineOut"></output></label>
+            <input id="lineMm" type="range" min="0.4" max="3" step="0.1">
+          </div>
+        </div>
+
+        <div class="panel" data-panel="shape">
+          <div class="field">
+            <label>Number of colors <output id="kOut"></output></label>
+            <input id="kIn" type="range" min="2" max="10" step="1">
+          </div>
+          <div class="field">
+            <label>Detail <output id="detailOut"></output></label>
+            <input id="detailIn" type="range" min="1" max="5" step="1">
+            <p class="muted small">Lower = fewer, bigger pieces (easier to cut).</p>
+          </div>
+          <div class="field">
+            <label>Background</label>
+            <div class="row">
+              <button id="aiBg" class="secondary">Remove background (AI)</button>
+              <button id="restorePhoto" class="ghost small" hidden>Restore photo</button>
+            </div>
+            <p class="muted small">Or use <b>Tap: Erase piece</b> to remove parts one at a time. The AI model downloads once (~40 MB), then works offline.</p>
+          </div>
+          <div class="field">
+            <button id="recrop" class="ghost">Re-crop photo</button>
+          </div>
+        </div>
+
+        <div class="panel" data-panel="colors">
+          <p class="muted small">Tap a swatch to change it to your fabric color. Piece 1 is the bottom (base) layer.</p>
+          <div id="colorList"></div>
+          <button id="resetColors" class="ghost small">Reset colors &amp; merges</button>
+        </div>
+
+        <div class="panel" data-panel="export">
+          <div class="field">
+            <label>Tuck-under allowance</label>
+            <select id="allowance">
+              <option value="0">None</option>
+              <option value="0.0625">1/16″</option>
+              <option value="0.125">1/8″</option>
+              <option value="0.1875">3/16″</option>
+              <option value="0.25">1/4″</option>
+            </select>
+            <p class="muted small">Lower pieces get extra fabric that slides under the pieces on top.</p>
+          </div>
+          <label class="check"><input id="mirror" type="checkbox"> Mirror templates (for tracing on fusible web)</label>
+          <div class="export-btns">
+            <button id="printBtn" class="primary">Print templates / Save PDF</button>
+            <button id="psdBtn" class="secondary">Send to Procreate (layered PSD)</button>
+            <button id="pngBtn" class="ghost">Save PNG</button>
+            <button id="svgBtn" class="ghost">Save SVG</button>
+          </div>
+          <p class="muted small">Print at <b>100% / actual size</b>. Check the 1″ test square on page 1.</p>
+        </div>
+      </div>
+    </div>
+  </section>
+</div>
+
+<div id="print"></div>
+
+<script src="vendor/d3-array.min.js"></script>
+<script src="vendor/d3-contour.min.js"></script>
+<script src="js/pipeline.js"></script>
+<script src="js/app.js"></script>
+</body>
+</html>
