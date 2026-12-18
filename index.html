@@ -71,6 +71,11 @@
       <div id="stageWrap">
         <div id="stage"></div>
         <div id="sizeBadge"></div>
+        <div class="zoom-ctl" role="group" aria-label="Zoom">
+          <button id="zoomOut" aria-label="Zoom out" title="Zoom out">−</button>
+          <button id="zoomReset" aria-label="Reset zoom" title="Reset zoom">100%</button>
+          <button id="zoomIn" aria-label="Zoom in" title="Zoom in">+</button>
+        </div>
         <div id="busy"><div class="spinner"></div><span id="busyText">Working…</span></div>
         <div id="toast"></div>
       </div>
@@ -104,7 +109,7 @@
             </div>
             <input id="sizeSlider" type="range" min="1.5" max="12" step="0.25">
             <div class="chips" id="sizeChips">
-              <button data-long="3">3″</button><button data-long="4">4″</button>
+              <button data-long="2">2″</button><button data-long="3">3″</button><button data-long="4">4″</button>
               <button data-long="5">5″</button><button data-long="6">6″</button><button data-long="8">8″</button>
             </div>
             <p class="muted small">Chips set the longest side.</p>
@@ -189,6 +194,7 @@
     </ol>
     <h3>Tapping the design</h3>
     <p><b>🎨 Select piece</b> highlights a piece and jumps to its color. <b>✂️ Erase piece</b> deletes the piece you tap. <b>↶ Undo</b> brings the last one back.</p>
+    <p><b>Zoom:</b> pinch the design, scroll on a computer, or use the <b>− / +</b> buttons. Drag to move around when zoomed in. Tap <b>100%</b> to fit it again.</p>
     <h3>Words you’ll see</h3>
     <dl>
       <dt>Base layer</dt><dd>Piece 1, the bottom fabric everything else sits on.</dd>
