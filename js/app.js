@@ -42,7 +42,7 @@
     B: null,
     mode: 'pick',
     selected: -1,
-    tab: 'size'
+    tab: 'shape'
   };
   const set = () => S.patch.settings;
 
@@ -162,6 +162,10 @@
     box.addEventListener('pointercancel', end);
   })();
   window.addEventListener('resize', () => { if ($('#crop').classList.contains('active')) layoutCrop(); });
+  $('#cropAll').addEventListener('click', () => {
+    C.rect = { x: 0, y: 0, w: C.img.naturalWidth, h: C.img.naturalHeight };
+    drawCropBox();
+  });
   $('#cropCancel').addEventListener('click', () => {
     if (C.existing) show('editor'); else show('home');
   });
@@ -197,6 +201,8 @@
     S.patch = p; S.A = null; S.Akey = ''; S.B = null; S.selected = -1; S.work = null;
     $('#patchName').value = p.name;
     show('editor');
+    switchTab(savedA ? 'colors' : 'shape');
+    setMode('pick');
     syncControls();
     busy(true, 'Opening…');
     await nextFrame();
@@ -212,7 +218,7 @@
       return;
     }
     await compute(true);
-    if (fresh) save(true);
+    if (fresh) { save(true); maybeFirstHelp(); }
   }
 
   async function loadWork() {
@@ -313,6 +319,8 @@
     const st = set();
     $('#stage').innerHTML = designSVG({ dark: st.style === 'dark', highlight: S.selected });
     $('#stageWrap').classList.toggle('dark', st.style === 'dark');
+    $('#styleToggle').textContent = st.style === 'dark' ? '◑ Light' : '◐ Dark';
+    $('#undoErase').disabled = !st.erased.length;
     const g = geo();
     $('#sizeBadge').textContent = `${g.wIn.toFixed(2)}″ × ${g.hIn.toFixed(2)}″`;
     syncSize();
@@ -340,11 +348,11 @@
     const B = S.B;
     $('#colorList').innerHTML = B.layers.map((l, i) => {
       const c = colorOf(l);
-      const others = B.layers.filter(o => o !== l).map(o => `<option value="${o.label}">into piece ${B.layers.indexOf(o) + 1}</option>`).join('');
+      const others = B.layers.filter(o => o !== l).map(o => `<option value="${o.label}">piece ${B.layers.indexOf(o) + 1}</option>`).join('');
       return `<div class="crow${S.selected === i ? ' sel' : ''}" data-i="${i}">
         <label class="sw" style="background:${c}"><input type="color" value="${c}" data-label="${l.label}" aria-label="Color for piece ${i + 1}"></label>
         <div class="cinfo"><b>Piece ${i + 1}${i === 0 ? ' · base' : ''}</b><span>${c.toUpperCase()} · ${(l.area * 100).toFixed(0)}%</span></div>
-        <select data-merge="${l.label}" aria-label="Merge piece ${i + 1}"><option value="">Merge…</option>${others}</select>
+        <select data-merge="${l.label}" aria-label="Combine piece ${i + 1} with another piece"><option value="">Combine with…</option>${others}</select>
       </div>`;
     }).join('');
   }
@@ -370,7 +378,11 @@
     S.selected = S.selected === +row.dataset.i ? -1 : +row.dataset.i;
     render();
   });
-  $('#resetColors').addEventListener('click', () => { set().colors = {}; set().merges = []; compute(false); save(); });
+  $('#resetColors').addEventListener('click', () => {
+    if (!Object.keys(set().colors).length && !set().merges.length) { toast('Colors are already the originals'); return; }
+    if (!confirm('Put back the original colors and split combined pieces?')) return;
+    set().colors = {}; set().merges = []; compute(false); save();
+  });
 
   // tap on design
   (function stageTap() {
@@ -391,10 +403,12 @@
         if (L < 0) { toast('That spot is already empty'); return; }
         set().erased.push([x / (B.w - 1), y / (B.h - 1)]);
         compute(false); save();
+        toast('Piece erased. Tap ↶ Undo to bring it back.');
       } else {
         const i = B.layers.findIndex(l => l.label === L);
         S.selected = i;
         render();
+        if (i < 0) toast('That spot is empty. Tap a colored piece.');
         if (i >= 0) {
           switchTab('colors');
           const row = $(`.crow[data-i="${i}"]`); row && row.scrollIntoView({ block: 'nearest', behavior: 'smooth' });
@@ -403,11 +417,18 @@
     });
   })();
 
-  $$('.seg button').forEach(b => b.addEventListener('click', () => {
-    S.mode = b.dataset.mode;
-    $$('.seg button').forEach(x => x.classList.toggle('on', x === b));
-    $('#stageWrap').classList.toggle('erasing', S.mode === 'erase');
-  }));
+  const MODE_HINT = {
+    pick: 'Tap any piece of the design to select it and change its color.',
+    erase: 'Erase is on: each piece you tap is removed. Switch back to 🎨 Select piece when you’re done.'
+  };
+  function setMode(m) {
+    S.mode = m;
+    $$('.seg button').forEach(x => { const on = x.dataset.mode === m; x.classList.toggle('on', on); x.setAttribute('aria-pressed', on); });
+    $('#stageWrap').classList.toggle('erasing', m === 'erase');
+    $('#modeHint').textContent = MODE_HINT[m];
+    $('#modeHint').classList.toggle('erase', m === 'erase');
+  }
+  $$('.seg button').forEach(b => b.addEventListener('click', () => setMode(b.dataset.mode)));
   $('#undoErase').addEventListener('click', () => {
     if (!set().erased.length) { toast('Nothing to undo'); return; }
     set().erased.pop(); compute(false); save();
@@ -419,6 +440,36 @@
     $$('.panel').forEach(p => p.classList.toggle('on', p.dataset.panel === t));
   }
   $$('.tabs button').forEach(b => b.addEventListener('click', () => switchTab(b.dataset.tab)));
+  // "Next" buttons walk beginners through the tabs in order
+  (function nextButtons() {
+    const order = $$('.tabs button').map(b => b.dataset.tab);
+    order.slice(0, -1).forEach((t, i) => {
+      const nxt = order[i + 1];
+      const label = $(`.tabs [data-tab="${nxt}"]`).lastChild.textContent.trim();
+      const b = document.createElement('button');
+      b.className = 'ghost next-btn'; b.textContent = `Next: ${label} ›`;
+      b.addEventListener('click', () => { switchTab(nxt); $(`.panel[data-panel="${nxt}"]`).scrollTop = 0; });
+      $(`.panel[data-panel="${t}"]`).appendChild(b);
+    });
+  })();
+
+  // help sheet (shown once automatically, then from the ? button)
+  const HELP_KEY = 'pm-help-seen';
+  function openHelp() { $('#help').hidden = false; $('#helpDone').focus(); }
+  function closeHelp() {
+    $('#help').hidden = true;
+    try { localStorage.setItem(HELP_KEY, '1'); } catch (e) { /* private mode */ }
+  }
+  $('#helpBtn').addEventListener('click', openHelp);
+  $('#helpClose').addEventListener('click', closeHelp);
+  $('#helpDone').addEventListener('click', closeHelp);
+  $('#help').addEventListener('click', e => { if (e.target.id === 'help') closeHelp(); });
+  document.addEventListener('keydown', e => { if (e.key === 'Escape' && !$('#help').hidden) closeHelp(); });
+  function maybeFirstHelp() {
+    let seen = false;
+    try { seen = !!localStorage.getItem(HELP_KEY); } catch (e) { seen = true; }
+    if (!seen) openHelp();
+  }
 
   // size
   function setWidth(w) {
@@ -530,15 +581,15 @@
       out = await simpleRemoveBackground(src);
       if (out) {
         await applyNewSrc(out);
-        toast((navigator.onLine === false ? 'Offline: ' : 'AI unavailable: ') + 'used quick removal. Check edges, or use “Tap: Erase piece”.');
+        toast((navigator.onLine === false ? 'Offline: ' : 'AI unavailable: ') + 'used quick removal. Check the edges, or use ✂️ Erase piece.');
       } else {
         busy(false);
-        toast('Couldn’t remove the background' + (navigator.onLine === false ? ' (offline)' : '') + '. Try “Tap: Erase piece” instead.');
+        toast('Couldn’t remove the background' + (navigator.onLine === false ? ' (offline)' : '') + '. Try ✂️ Erase piece instead.');
       }
       if (aiErr && !out) console.warn('Quick removal found no plain background either');
     } catch (err) {
       console.error(err); busy(false);
-      toast('Background removal failed. Try “Tap: Erase piece” instead.');
+      toast('Background removal failed. Try ✂️ Erase piece instead.');
     } finally {
       bgRunning = false;
     }
