@@ -8,7 +8,7 @@
 
   const DEFAULTS = {
     k: 6, detail: 3, widthIn: 5, lineMm: 1.2, style: 'light',
-    allowance: 0.125, mirror: false, merges: [], colors: {}, erased: []
+    allowance: 0.125, mirror: false, pieces: 0, merges: [], colors: {}, erased: []
   };
   const WORK_MAX = 640;
 
@@ -291,7 +291,7 @@
     if (opts.highlight >= 0 && B.layers[opts.highlight]) {
       body += `<path class="hl" d="${B.layers[opts.highlight].path}" fill="none" stroke="#e8553d" stroke-width="${Math.max(2, g.lw * 1.4).toFixed(2)}" stroke-dasharray="${(g.lw * 3).toFixed(1)} ${(g.lw * 2).toFixed(1)}"/>`;
     }
-    if (opts.numbers) body += numbersSVG(g, opts.dark);
+    if (opts.numbers) body += numbersSVG(g, opts.dark, opts.numberMap);
     let size = '';
     if (opts.physical) {
       let wi = vb.w / g.pxPerIn, hi = vb.h / g.pxPerIn;
@@ -301,14 +301,14 @@
     return `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}" ${size} preserveAspectRatio="xMidYMid meet">${body}</svg>`;
   }
 
-  function numbersSVG(g, dark) {
+  function numbersSVG(g, dark, map) {
     const fs = Math.max(6, 0.16 * g.pxPerIn);
     let out = '';
     const seen = new Map();
     for (const n of S.B.numbers) {
       if (n.r < fs * 0.55) continue;
       out += `<g><circle cx="${n.x}" cy="${n.y}" r="${(fs * 0.62).toFixed(1)}" fill="${dark ? '#2a2830' : '#fff'}" stroke="${dark ? '#fff' : '#1d1b18'}" stroke-width="${(fs * 0.08).toFixed(2)}"/>` +
-        `<text x="${n.x}" y="${n.y}" font-size="${fs.toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system,Helvetica,Arial,sans-serif" font-weight="700" fill="${dark ? '#fff' : '#1d1b18'}">${n.layer + 1}</text></g>`;
+        `<text x="${n.x}" y="${n.y}" font-size="${fs.toFixed(1)}" text-anchor="middle" dominant-baseline="central" font-family="-apple-system,Helvetica,Arial,sans-serif" font-weight="700" fill="${dark ? '#fff' : '#1d1b18'}">${(map ? map[n.layer] : n.layer) + 1}</text></g>`;
       seen.set(n.layer, true);
     }
     return out;
@@ -342,9 +342,11 @@
     $('#lineMm').value = st.lineMm; $('#lineOut').textContent = st.lineMm.toFixed(1) + ' mm';
     $('#allowance').value = String(st.allowance);
     $('#mirror').checked = !!st.mirror;
+    syncPieces();
   }
 
   function renderColors() {
+    syncPieces();
     const B = S.B;
     $('#colorList').innerHTML = B.layers.map((l, i) => {
       const c = colorOf(l);
@@ -748,6 +750,58 @@
 
   $('#allowance').addEventListener('change', e => { set().allowance = parseFloat(e.target.value); save(); });
   $('#mirror').addEventListener('change', e => { set().mirror = e.target.checked; save(); });
+  $('#pieces').addEventListener('change', e => { set().pieces = parseInt(e.target.value, 10) || 0; save(); });
+  // Fill the piece-count menu: 1 up to every color in the design.
+  function syncPieces() {
+    const n = S.B ? S.B.layers.length : 0, sel = $('#pieces');
+    if (!sel || !n) return;
+    let opts = `<option value="0">All ${n} (one per color)</option>`;
+    for (let i = n - 1; i >= 1; i--) opts += `<option value="${i}">${i}</option>`;
+    sel.innerHTML = opts;
+    const want = set().pieces;
+    sel.value = want > 0 && want < n ? String(want) : '0';
+  }
+
+  // sRGB hex -> CIE Lab, to judge how alike two fabric colors look.
+  function hexLab(hex) {
+    const v = parseInt(hex.slice(1), 16);
+    const lin = c => { c /= 255; return c <= 0.04045 ? c / 12.92 : Math.pow((c + 0.055) / 1.055, 2.4); };
+    const r = lin(v >> 16 & 255), g = lin(v >> 8 & 255), b = lin(v & 255);
+    const f = t => t > 0.008856 ? Math.cbrt(t) : 7.787 * t + 16 / 116;
+    const x = f((r * 0.4124 + g * 0.3576 + b * 0.1805) / 0.95047), y = f(r * 0.2126 + g * 0.7152 + b * 0.0722), z = f((r * 0.0193 + g * 0.1192 + b * 0.9505) / 1.08883);
+    return [116 * y - 16, 500 * (x - y), 200 * (y - z)];
+  }
+  // Group the design's colors into `count` template pieces, joining the most alike colors first.
+  // Each group keeps the color of its biggest member and stacks where its lowest member was.
+  function pieceGroups(count) {
+    const B = S.B, n = B.layers.length;
+    let groups = B.layers.map((l, i) => ({ members: [i], area: l.area, lab: hexLab(colorOf(l)) }));
+    count = count > 0 ? Math.min(count, n) : n;
+    while (groups.length > count) {
+      let best = [0, 1], bd = Infinity;
+      for (let a = 0; a < groups.length; a++) for (let b = a + 1; b < groups.length; b++) {
+        const p = groups[a].lab, q = groups[b].lab;
+        const d = Math.hypot(p[0] - q[0], p[1] - q[1], p[2] - q[2]);
+        if (d < bd) { bd = d; best = [a, b]; }
+      }
+      const [a, b] = best, A = groups[a], G = groups[b], area = A.area + G.area;
+      A.lab = A.lab.map((v, k) => (v * A.area + G.lab[k] * G.area) / area);
+      A.members = A.members.concat(G.members); A.area = area;
+      groups.splice(b, 1);
+    }
+    groups.forEach(gr => gr.members.sort((x, y) => x - y));
+    groups.sort((x, y) => x.members[0] - y.members[0]);
+    const map = new Array(n);
+    const out = groups.map((gr, gi) => {
+      gr.members.forEach(m => { map[m] = gi; });
+      const big = gr.members.reduce((x, y) => (B.layers[y].area > B.layers[x].area ? y : x));
+      const N = B.w * B.h, mask = new Uint8Array(N);
+      for (const m of gr.members) { const mm = B.masks[m]; for (let i = 0; i < N; i++) if (mm[i]) mask[i] = 1; }
+      return { color: colorOf(B.layers[big]), colors: gr.members.map(m => colorOf(B.layers[m])),
+        path: gr.members[0] === 0 ? B.silPath : gr.members.map(m => B.layers[m].path).join(' '), mask };
+    });
+    return { groups: out, map };
+  }
 
   // ---------- print sheets ----------
   async function doPrint(build, msg) {
@@ -793,33 +847,35 @@
     const mirrorT = st.mirror ? `transform="translate(${2 * vb.x + vb.w} 0) scale(-1 1)"` : '';
     const lwThin = Math.max(0.6, 0.012 * g.pxPerIn);
     const allowPx = Math.round(st.allowance * g.pxPerIn);
-    const T = PatchPipeline.templates(B, allowPx);
+    const P = pieceGroups(st.pieces), GR = P.groups, NP = GR.length;
+    const T = PatchPipeline.templates({ w: B.w, h: B.h, sil: B.sil, masks: GR.map(gr => gr.mask) }, allowPx);
+    const also = gr => gr.colors.length > 1 ? ` (also covers ${gr.colors.filter(c => c !== gr.color).map(c => c.toUpperCase()).join(', ')})` : '';
     const name = esc(S.patch.name);
     const testSquare = '<div class="test-sq"><div></div><span>1″ test square. Measure it after printing.</span></div>';
 
-    const key = B.layers.map((l, i) => `<li><i style="background:${colorOf(l)}"></i><b>${i + 1}</b> ${colorOf(l).toUpperCase()}${i === 0 ? ' (base)' : ''}</li>`).join('');
+    const key = GR.map((gr, i) => `<li><i style="background:${gr.color}"></i><b>${i + 1}</b> ${gr.color.toUpperCase()}${i === 0 ? ' (base)' : ''}${also(gr)}</li>`).join('');
 
     let html = `<div class="page">
-      <header><h1>${name}</h1><p>Finished size ${dims} · ${B.layers.length} fabrics</p></header>
+      <header><h1>${name}</h1><p>Finished size ${dims} · ${NP} fabric pieces</p></header>
       ${testSquare}${scaledNote}
       <div class="art">${designSVG({ physical: true, maxIn: MAX })}</div>
       <ol class="key">${key}</ol>
     </div>`;
 
     html += `<div class="page">
-      <header><h1>${name}: placement guide</h1><p>Numbers show which piece goes where. Lay pieces in order: 1 first, ${B.layers.length} last.</p></header>
+      <header><h1>${name}: placement guide</h1><p>Numbers show which piece goes where. Lay pieces in order: 1 first, ${NP} last.</p></header>
       ${scaledNote}
-      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}>${designSVG({ fills: false, numbers: true }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg></div>
+      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}>${designSVG({ fills: false, numbers: true, numberMap: P.map }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg></div>
     </div>`;
 
-    B.layers.forEach((l, i) => {
-      const c = colorOf(l);
+    GR.forEach((gr, i) => {
+      const c = gr.color;
       html += `<div class="page">
-        <header><h1><i class="sw" style="background:${c}"></i>Piece ${i + 1} of ${B.layers.length} · ${c.toUpperCase()}</h1>
-        <p>${i === 0 ? 'Base piece, laid down first. ' : ''}Solid line = cut. Dashed line = finished edge.${st.mirror ? ' <b>MIRRORED</b> for fusible web.' : ''}</p></header>
+        <header><h1><i class="sw" style="background:${c}"></i>Piece ${i + 1} of ${NP} · ${c.toUpperCase()}</h1>
+        <p>${i === 0 ? 'Base piece, laid down first. ' : ''}${gr.colors.length > 1 ? `Covers ${gr.colors.length} colors${also(gr)}. ` : ''}Solid line = cut. Dashed line = finished edge.${st.mirror ? ' <b>MIRRORED</b> for fusible web.' : ''}</p></header>
         ${scaledNote}
         <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
-          <path d="${i === 0 ? B.silPath : l.path}" fill="${c}" fill-opacity="0.22" fill-rule="evenodd" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
+          <path d="${gr.path}" fill="${c}" fill-opacity="0.22" fill-rule="evenodd" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
           <path d="${T.pieces[i]}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}" fill-rule="evenodd"/>
         </g></svg></div>
       </div>`;
