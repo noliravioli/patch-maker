@@ -814,83 +814,128 @@
   $('#printBtn').addEventListener('click', () => doPrint(buildPrint, 'Getting ready to print…'));
   $('#templatesBtn').addEventListener('click', () => doPrint(buildTemplates, 'Making templates…'));
 
-  function setPrintPage(size, marginIn) {
+  // Page margin 0 stops the browser adding its own header and footer (date, title, URL, page numbers);
+  // the margin is put back as padding on each page instead.
+  function setPrintPage(size, marginIn, pageH) {
     let style = $('#printPageStyle');
     if (!style) { style = document.createElement('style'); style.id = 'printPageStyle'; document.head.appendChild(style); }
-    style.textContent = `@media print { @page { size: ${size}; margin: ${marginIn}in; } }`;
+    style.textContent = `@media print { @page { size: ${size}; margin: 0; }
+      html, body { margin: 0 !important; padding: 0 !important; }
+      #print .page { padding: ${marginIn}in; box-sizing: border-box; }
+      ${pageH ? `#print .page.sheet { height: ${(pageH - 0.02).toFixed(3)}in; position: relative; overflow: hidden; }
+      #print .page.solo { height: ${(pageH - 0.02).toFixed(3)}in; overflow: hidden; display: flex; align-items: center; justify-content: center; }` : ''} }`;
   }
-
-  // One page: just the finished patch, at the exact size chosen in the Size tab.
   function buildPrint() {
     const g = geo(), vb = g.vb;
     const wi = vb.w / g.pxPerIn, hi = vb.h / g.pxPerIn;
     const M = 0.4; // page margin (inches)
     const fits = (pw, ph) => wi <= pw - 2 * M && hi <= ph - 2 * M;
     // Letter if it fits, else landscape Letter, else a page sized to the patch (never shrink it).
-    const page = fits(8.5, 11) ? 'letter portrait' : fits(11, 8.5) ? 'letter landscape'
-      : `${(wi + 2 * M).toFixed(3)}in ${(hi + 2 * M).toFixed(3)}in`;
-    setPrintPage(page, M);
-    $('#print').innerHTML = `<div class="page"><div class="art">${designSVG({ physical: true })}</div></div>`;
+    const [page, pageH] = fits(8.5, 11) ? ['letter portrait', 11] : fits(11, 8.5) ? ['letter landscape', 8.5]
+      : [`${(wi + 2 * M).toFixed(3)}in ${(hi + 2 * M).toFixed(3)}in`, hi + 2 * M];
+    setPrintPage(page, M, pageH);
+    $('#print').innerHTML = `<div class="page solo"><div class="art">${designSVG({ physical: true })}</div></div>`;
   }
 
-  // Cutting templates: overview, placement guide, one page per piece, and backing.
+  // Cutting templates: the whole patch (numbered, as the placement guide), every piece and the
+  // backing, all at true size, packed onto as few Letter pages as possible.
   function buildTemplates() {
-    const B = S.B, st = set(), g = geo(), vb = g.vb;
-    const MAX = [7.5, 8.6]; // printable area on Letter (inches), leaving room for headers
-    const wi = vb.w / g.pxPerIn, hi = vb.h / g.pxPerIn;
-    const fit = Math.min(1, MAX[0] / wi, MAX[1] / hi);
-    const scaledNote = fit < 1
-      ? `<p class="warn">Too big for one page, so this is shrunk to ${Math.round(fit * 100)}%. Use a smaller patch size for true-size templates.</p>` : '';
-    const dims = `${g.wIn.toFixed(2)}″ × ${g.hIn.toFixed(2)}″ (${(g.wIn * 2.54).toFixed(1)} × ${(g.hIn * 2.54).toFixed(1)} cm)`;
-    const sizeAttr = `width="${(wi * fit).toFixed(3)}in" height="${(hi * fit).toFixed(3)}in"`;
-    const vbAttr = `viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}"`;
-    const mirrorT = st.mirror ? `transform="translate(${2 * vb.x + vb.w} 0) scale(-1 1)"` : '';
-    const lwThin = Math.max(0.6, 0.012 * g.pxPerIn);
-    const allowPx = Math.round(st.allowance * g.pxPerIn);
+    const B = S.B, st = set(), g = geo(), vb = g.vb, ppi = g.pxPerIn;
+    const lwThin = Math.max(0.6, 0.012 * ppi);
+    const allowPx = Math.round(st.allowance * ppi);
     const P = pieceGroups(st.pieces), GR = P.groups, NP = GR.length;
     const T = PatchPipeline.templates({ w: B.w, h: B.h, sil: B.sil, masks: GR.map(gr => gr.mask) }, allowPx);
-    const also = gr => gr.colors.length > 1 ? ` (also covers ${gr.colors.filter(c => c !== gr.color).map(c => c.toUpperCase()).join(', ')})` : '';
-    const name = esc(S.patch.name);
-    const testSquare = '<div class="test-sq"><div></div><span>1″ test square. Measure it after printing.</span></div>';
+    const dash = `stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"`;
+    const cut = `stroke="#000" stroke-width="${(lwThin * 1.6).toFixed(2)}"`;
 
-    const key = GR.map((gr, i) => `<li><i style="background:${gr.color}"></i><b>${i + 1}</b> ${gr.color.toUpperCase()}${i === 0 ? ' (base)' : ''}${also(gr)}</li>`).join('');
-
-    let html = `<div class="page">
-      <header><h1>${name}</h1><p>Finished size ${dims} · ${NP} fabric pieces</p></header>
-      ${testSquare}${scaledNote}
-      <div class="art">${designSVG({ physical: true, maxIn: MAX })}</div>
-      <ol class="key">${key}</ol>
-    </div>`;
-
-    html += `<div class="page">
-      <header><h1>${name}: placement guide</h1><p>Numbers show which piece goes where. Lay pieces in order: 1 first, ${NP} last.</p></header>
-      ${scaledNote}
-      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}>${designSVG({ fills: false, numbers: true, numberMap: P.map }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg></div>
-    </div>`;
-
-    GR.forEach((gr, i) => {
-      const c = gr.color;
-      html += `<div class="page">
-        <header><h1><i class="sw" style="background:${c}"></i>Piece ${i + 1} of ${NP} · ${c.toUpperCase()}</h1>
-        <p>${i === 0 ? 'Base piece, laid down first. ' : ''}${gr.colors.length > 1 ? `Covers ${gr.colors.length} colors${also(gr)}. ` : ''}Solid line = cut. Dashed line = finished edge.${st.mirror ? ' <b>MIRRORED</b> for fusible web.' : ''}</p></header>
-        ${scaledNote}
-        <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
-          <path d="${gr.path}" fill="${c}" fill-opacity="0.22" fill-rule="evenodd" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
-          <path d="${T.pieces[i]}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}" fill-rule="evenodd"/>
-        </g></svg></div>
-      </div>`;
+    // Each item: SVG content in grid px, the path(s) that set its size, and a short label.
+    const items = [{
+      label: `Whole patch · ${g.wIn.toFixed(2)}″ wide · lay pieces 1 to ${NP}`,
+      body: designSVG({ numbers: true, numberMap: P.map }).replace(/^<svg[^>]*>|<\/svg>$/g, ''),
+      box: { x: vb.x, y: vb.y, w: vb.w, h: vb.h }, mirror: false
+    }];
+    GR.forEach((gr, i) => items.push({
+      label: `${i + 1} · ${gr.color.toUpperCase()}${i === 0 ? ' · base' : ''}${gr.colors.length > 1 ? ` · +${gr.colors.length - 1} colors` : ''}`,
+      body: `<path d="${gr.path}" fill="${gr.color}" fill-opacity="0.22" fill-rule="evenodd" ${dash}/><path d="${T.pieces[i]}" fill="none" fill-rule="evenodd" ${cut}/>`,
+      measure: T.pieces[i] + ' ' + gr.path, mirror: st.mirror
+    }));
+    items.push({
+      label: 'Backing · trim to dashed line after stitching',
+      body: `<path d="${B.silPath}" fill="none" ${dash}/><path d="${T.backing}" fill="none" ${cut}/>`,
+      measure: T.backing, mirror: st.mirror
     });
 
-    html += `<div class="page">
-      <header><h1>Backing / stabilizer</h1><p>Cut 1 from felt, stabilizer or backing fabric. It is cut larger, so trim it to the finished outline (dashed) after stitching.</p></header>
-      ${scaledNote}
-      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
-        <path d="${B.silPath}" fill="none" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
-        <path d="${T.backing}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}"/>
-      </g></svg></div>
-    </div>`;
-    setPrintPage('letter portrait', 0.4);
+    // Measure the pieces' real extents, so small pieces take little paper.
+    const probe = document.createElementNS('http://www.w3.org/2000/svg', 'svg');
+    probe.setAttribute('style', 'position:absolute;left:-9999px;top:0;width:10px;height:10px;visibility:hidden');
+    document.body.appendChild(probe);
+    for (const it of items) {
+      if (it.box) continue;
+      const path = document.createElementNS('http://www.w3.org/2000/svg', 'path');
+      path.setAttribute('d', it.measure); probe.appendChild(path);
+      const r = path.getBBox(), pad = lwThin * 2;
+      it.box = { x: r.x - pad, y: r.y - pad, w: r.width + 2 * pad, h: r.height + 2 * pad };
+    }
+    probe.remove();
+
+    const LABEL = 0.17, GAP = 0.12, M = 0.3; // inches
+    for (const it of items) { it.wi = it.box.w / ppi; it.hi = it.box.h / ppi + LABEL; }
+    // Letter, unless an item is too big even turned sideways: then a page big enough for it.
+    let PW = 8.5, PH = 11;
+    const big = items.filter(it => !(it.wi <= PW - 2 * M && it.hi <= PH - 2 * M) && !(it.hi - LABEL + LABEL <= PW - 2 * M && it.wi + LABEL <= PH - 2 * M));
+    for (const it of big) { PW = Math.max(PW, it.wi + 2 * M); PH = Math.max(PH, it.hi + 2 * M); }
+    const AW = PW - 2 * M, AH = PH - 2 * M;
+    // Shelf packing: each item goes on the first shelf or page with room. A few orders and
+    // turning rules are tried, and the layout with the fewest pages (then least height) wins.
+    const pack = (rule, order) => {
+      for (const it of items) {
+        const rw = it.hi - LABEL, rh = it.wi + LABEL;
+        const fitsUp = it.wi <= AW && it.hi <= AH, fitsSide = rw <= AW && rh <= AH;
+        const side = !fitsUp || (fitsSide && (rule === 'flat' ? rh < it.hi : rule === 'tall' ? rh > it.hi : false));
+        it.w = side ? rw : it.wi; it.h = side ? rh : it.hi;
+        it._rot = side;
+      }
+      const pages = [];
+      for (const it of items.slice().sort(order)) {
+        let placed = false;
+        for (const pg of pages) {
+          for (const sh of pg.shelves) {
+            if (it.h <= sh.h + 1e-6 && sh.x + it.w <= AW + 1e-6) { it._x = sh.x; it._y = sh.y; sh.x += it.w + GAP; placed = true; break; }
+          }
+          if (!placed && pg.y + it.h <= AH + 1e-6) {
+            it._x = 0; it._y = pg.y; pg.shelves.push({ y: pg.y, h: it.h, x: it.w + GAP }); pg.y += it.h + GAP; placed = true;
+          }
+          if (placed) { pg.items.push(it); break; }
+        }
+        if (!placed) { it._x = 0; it._y = 0; pages.push({ y: it.h + GAP, shelves: [{ y: 0, h: it.h, x: it.w + GAP }], items: [it] }); }
+      }
+      return { pages: pages.map(pg => ({ y: pg.y, items: pg.items.map(it => ({ it, x: it._x, y: it._y, rot: it._rot, w: it.w })) })) };
+    };
+    let best = null;
+    for (const rule of ['flat', 'none', 'tall'])
+      for (const order of [(p, q) => q.h - p.h, (p, q) => q.w * q.h - p.w * p.h, (p, q) => Math.max(q.w, q.h) - Math.max(p.w, p.h)]) {
+        const r = pack(rule, order), used = r.pages.reduce((t, pg) => t + pg.y, 0);
+        if (!best || r.pages.length < best.pages.length || (r.pages.length === best.pages.length && used < best.used)) best = Object.assign(r, { used });
+      }
+    const pages = best.pages.map(pg => ({ items: pg.items.map(e => Object.assign(e.it, { x: e.x, y: e.y, rot: e.rot, w: e.w })) }));
+
+    const f = v => v.toFixed(3);
+    let html = '';
+    for (const pg of pages) {
+      html += `<div class="page sheet">`;
+      for (const it of pg.items) {
+        const { x, y, w, h } = it.box;
+        const mir = it.mirror ? ` transform="translate(${f(2 * x + w)} 0) scale(-1 1)"` : '';
+        const svg = it.rot
+          ? `<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 ${f(h)} ${f(w)}" width="${f(h / ppi)}in" height="${f(w / ppi)}in"><g transform="translate(${f(h)} 0) rotate(90) translate(${f(-x)} ${f(-y)})"><g${mir}>${it.body}</g></g></svg>`
+          : `<svg xmlns="http://www.w3.org/2000/svg" viewBox="${f(x)} ${f(y)} ${f(w)} ${f(h)}" width="${f(w / ppi)}in" height="${f(h / ppi)}in"><g${mir}>${it.body}</g></svg>`;
+        html += `<div class="item" style="left:${f(it.x)}in;top:${f(it.y)}in;width:${f(it.w)}in"><span>${it.label}${it.mirror ? ' · mirrored' : ''}</span>${svg}</div>`;
+      }
+      html += `</div>`;
+    }
+    setPrintPage(`${f(PW)}in ${f(PH)}in`, M, PH);
     $('#print').innerHTML = html;
+    return pages.length;
   }
 
 
