@@ -758,60 +758,19 @@
     window.print();
   });
 
+  // One page: just the finished patch, at the exact size chosen in the Size tab.
   function buildPrint() {
-    const B = S.B, st = set(), g = geo(), vb = g.vb;
-    const MAX = [7.5, 8.6]; // printable area on Letter (inches), leaving room for headers
+    const g = geo(), vb = g.vb;
     const wi = vb.w / g.pxPerIn, hi = vb.h / g.pxPerIn;
-    const fit = Math.min(1, MAX[0] / wi, MAX[1] / hi);
-    const scaledNote = fit < 1
-      ? `<p class="warn">Too big for one page, so this is shrunk to ${Math.round(fit * 100)}%. Use a smaller patch size for true-size templates.</p>` : '';
-    const dims = `${g.wIn.toFixed(2)}″ × ${g.hIn.toFixed(2)}″ (${(g.wIn * 2.54).toFixed(1)} × ${(g.hIn * 2.54).toFixed(1)} cm)`;
-    const sizeAttr = `width="${(wi * fit).toFixed(3)}in" height="${(hi * fit).toFixed(3)}in"`;
-    const vbAttr = `viewBox="${vb.x} ${vb.y} ${vb.w} ${vb.h}"`;
-    const mirrorT = st.mirror ? `transform="translate(${2 * vb.x + vb.w} 0) scale(-1 1)"` : '';
-    const lwThin = Math.max(0.6, 0.012 * g.pxPerIn);
-    const allowPx = Math.round(st.allowance * g.pxPerIn);
-    const T = PatchPipeline.templates(B, allowPx);
-    const name = esc(S.patch.name);
-    const testSquare = '<div class="test-sq"><div></div><span>1″ test square. Measure it after printing.</span></div>';
-
-    const key = B.layers.map((l, i) => `<li><i style="background:${colorOf(l)}"></i><b>${i + 1}</b> ${colorOf(l).toUpperCase()}${i === 0 ? ' (base)' : ''}</li>`).join('');
-
-    let html = `<div class="page">
-      <header><h1>${name}</h1><p>Finished size ${dims} · ${B.layers.length} fabrics</p></header>
-      ${testSquare}${scaledNote}
-      <div class="art">${designSVG({ physical: true, maxIn: MAX })}</div>
-      <ol class="key">${key}</ol>
-    </div>`;
-
-    html += `<div class="page">
-      <header><h1>${name}: placement guide</h1><p>Numbers show which piece goes where. Lay pieces in order: 1 first, ${B.layers.length} last.</p></header>
-      ${scaledNote}
-      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}>${designSVG({ fills: false, numbers: true }).replace(/^<svg[^>]*>|<\/svg>$/g, '')}</svg></div>
-    </div>`;
-
-    B.layers.forEach((l, i) => {
-      const c = colorOf(l);
-      html += `<div class="page">
-        <header><h1><i class="sw" style="background:${c}"></i>Piece ${i + 1} of ${B.layers.length} · ${c.toUpperCase()}</h1>
-        <p>${i === 0 ? 'Base piece, laid down first. ' : ''}Solid line = cut. Dashed line = finished edge.${st.mirror ? ' <b>MIRRORED</b> for fusible web.' : ''}</p></header>
-        ${scaledNote}
-        <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
-          <path d="${i === 0 ? B.silPath : l.path}" fill="${c}" fill-opacity="0.22" fill-rule="evenodd" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
-          <path d="${T.pieces[i]}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}" fill-rule="evenodd"/>
-        </g></svg></div>
-      </div>`;
-    });
-
-    html += `<div class="page">
-      <header><h1>Backing / stabilizer</h1><p>Cut 1 from felt, stabilizer or backing fabric. It is cut larger, so trim it to the finished outline (dashed) after stitching.</p></header>
-      ${scaledNote}
-      <div class="art"><svg xmlns="http://www.w3.org/2000/svg" ${vbAttr} ${sizeAttr}><g ${mirrorT}>
-        <path d="${B.silPath}" fill="none" stroke="#555" stroke-width="${lwThin}" stroke-dasharray="${lwThin * 4} ${lwThin * 3}"/>
-        <path d="${T.backing}" fill="none" stroke="#000" stroke-width="${lwThin * 1.6}"/>
-      </g></svg></div>
-    </div>`;
-    $('#print').innerHTML = html;
+    const M = 0.4; // page margin (inches)
+    const fits = (pw, ph) => wi <= pw - 2 * M && hi <= ph - 2 * M;
+    // Letter if it fits, else landscape Letter, else a page sized to the patch (never shrink it).
+    const page = fits(8.5, 11) ? 'letter portrait' : fits(11, 8.5) ? 'letter landscape'
+      : `${(wi + 2 * M).toFixed(3)}in ${(hi + 2 * M).toFixed(3)}in`;
+    let style = $('#printPageStyle');
+    if (!style) { style = document.createElement('style'); style.id = 'printPageStyle'; document.head.appendChild(style); }
+    style.textContent = `@media print { @page { size: ${page}; margin: ${M}in; } }`;
+    $('#print').innerHTML = `<div class="page"><div class="art">${designSVG({ physical: true })}</div></div>`;
   }
 
   // Older versions stored the uploaded photo. Convert those patches to the color map only and delete the photo.
