@@ -28,17 +28,23 @@
       <span>＋ New patch from photo</span>
       <input type="file" accept="image/*" id="fileInput" hidden>
     </label>
+    <ol class="howto" aria-label="How it works">
+      <li><b>Pick a photo</b><span>Clear, well lit, subject filling the frame.</span></li>
+      <li><b>Crop &amp; clean up</b><span>Trim the edges, remove the background.</span></li>
+      <li><b>Choose fabrics</b><span>Set how many colors, then match each to your fabric.</span></li>
+      <li><b>Print templates</b><span>Cut each piece out and stack them up.</span></li>
+    </ol>
     <h2 class="section-title">Your patches</h2>
     <div id="savedGrid" class="grid"></div>
-    <p id="emptyMsg" class="muted">No patches yet. Start with a clear photo, subject filling most of the frame.</p>
+    <p id="emptyMsg" class="muted">No patches yet. Tap <b>New patch from photo</b> above to make your first one.</p>
   </section>
 
   <!-- CROP -->
   <section id="crop" class="screen">
     <header class="bar">
       <button id="cropCancel" class="ghost">Cancel</button>
-      <span class="bar-title">Crop</span>
-      <button id="cropDone" class="primary">Next</button>
+      <span class="bar-title">Crop your photo</span>
+      <button id="cropDone" class="primary">Next ›</button>
     </header>
     <div id="cropStage">
       <canvas id="cropCanvas"></canvas>
@@ -46,7 +52,10 @@
         <i class="h nw"></i><i class="h ne"></i><i class="h sw"></i><i class="h se"></i>
       </div>
     </div>
-    <p class="hint">Drag the box to move it, or drag its corners to resize. Keep just your subject.</p>
+    <div class="hint">
+      <p>Drag the box to move it, or drag a corner to resize. Keep just your subject, with a little space around it.</p>
+      <button id="cropAll" class="ghost small">Use whole photo</button>
+    </div>
   </section>
 
   <!-- EDITOR -->
@@ -54,7 +63,8 @@
     <header class="bar">
       <button id="edBack" class="ghost">‹ Patches</button>
       <input id="patchName" class="name-input" aria-label="Patch name">
-      <button id="styleToggle" class="ghost" title="Switch line style">◐</button>
+      <button id="styleToggle" class="ghost small" title="Switch between light and dark preview" aria-label="Switch between light and dark preview">◐ Dark</button>
+      <button id="helpBtn" class="ghost small help-btn" aria-label="Help">?</button>
     </header>
 
     <div class="ed-body">
@@ -67,18 +77,20 @@
 
       <div class="ed-side">
         <div class="tools">
-          <div class="seg" role="group" aria-label="Tap mode">
-            <button data-mode="pick" class="on">Tap: Select color</button>
-            <button data-mode="erase">Tap: Erase piece</button>
+          <span class="tools-label">Tap the design to:</span>
+          <div class="seg" role="group" aria-label="What tapping the design does">
+            <button data-mode="pick" class="on" aria-pressed="true">🎨 Select piece</button>
+            <button data-mode="erase" aria-pressed="false">✂️ Erase piece</button>
           </div>
-          <button id="undoErase" class="ghost small">Undo erase</button>
+          <button id="undoErase" class="ghost small" disabled aria-label="Undo last erase" title="Undo last erase">↶ Undo</button>
         </div>
+        <p id="modeHint" class="mode-hint">Tap any piece of the design to select it and change its color.</p>
 
         <nav class="tabs">
-          <button data-tab="size" class="on">Size</button>
-          <button data-tab="shape">Shape</button>
-          <button data-tab="colors">Colors</button>
-          <button data-tab="export">Export</button>
+          <button data-tab="shape"><i>1</i> Shape</button>
+          <button data-tab="colors"><i>2</i> Colors</button>
+          <button data-tab="size" class="on"><i>3</i> Size</button>
+          <button data-tab="export"><i>4</i> Export</button>
         </nav>
 
         <div class="panel on" data-panel="size">
@@ -107,6 +119,7 @@
           <div class="field">
             <label>Number of colors <output id="kOut"></output></label>
             <input id="kIn" type="range" min="2" max="10" step="1">
+            <p class="muted small">One color = one fabric. Fewer colors make a simpler patch.</p>
           </div>
           <div class="field">
             <label>Detail <output id="detailOut"></output></label>
@@ -119,16 +132,16 @@
               <button id="aiBg" class="secondary">Remove background (AI)</button>
               <button id="restorePhoto" class="ghost small" hidden>Restore photo</button>
             </div>
-            <p class="muted small">Or use <b>Tap: Erase piece</b> to remove parts one at a time. The AI model downloads once (~45 MB), then works offline. If it can’t load, a quick on-device remover is used instead (best on plain backgrounds).</p>
+            <p class="muted small">Or switch to <b>✂️ Erase piece</b> above and tap leftover bits to remove them one at a time. The first AI run downloads about 45 MB, then works offline.</p>
           </div>
           <div class="field">
-            <button id="recrop" class="ghost">Re-crop photo</button>
+            <button id="recrop" class="ghost">✂︎ Re-crop photo</button>
             <p id="noPhotoNote" class="muted small" hidden>Photos aren’t saved, so colors, detail, background and crop are locked on saved patches. Start a new patch to change them.</p>
           </div>
         </div>
 
         <div class="panel" data-panel="colors">
-          <p class="muted small">Tap a swatch to change it to your fabric color. Piece 1 is the bottom (base) layer.</p>
+          <p class="muted small">Tap a color square to match it to your fabric. Piece 1 is the bottom (base) layer; higher numbers sit on top. Tap a row to highlight that piece on the design.</p>
           <div id="colorList"></div>
           <button id="resetColors" class="ghost small">Reset colors &amp; merges</button>
         </div>
@@ -139,24 +152,47 @@
             <select id="allowance">
               <option value="0">None</option>
               <option value="0.0625">1/16″</option>
-              <option value="0.125">1/8″</option>
+              <option value="0.125">1/8″ (recommended)</option>
               <option value="0.1875">3/16″</option>
               <option value="0.25">1/4″</option>
             </select>
             <p class="muted small">Lower pieces get extra fabric that slides under the pieces on top.</p>
           </div>
-          <label class="check"><input id="mirror" type="checkbox"> Mirror templates (for tracing on fusible web)</label>
+          <label class="check"><input id="mirror" type="checkbox"> <span>Mirror templates<small class="muted">Turn on if you trace onto the paper side of fusible web.</small></span></label>
           <div class="export-btns">
-            <button id="printBtn" class="primary">Print templates / Save PDF</button>
-            <button id="psdBtn" class="secondary">Send to Procreate (layered PSD)</button>
-            <button id="pngBtn" class="ghost">Save PNG</button>
-            <button id="svgBtn" class="ghost">Save SVG</button>
+            <button id="printBtn" class="primary">🖨 Print templates / Save PDF<small>Best for cutting fabric</small></button>
+            <button id="psdBtn" class="secondary">Send to Procreate (layered PSD)<small>Each piece on its own layer</small></button>
+            <button id="pngBtn" class="ghost">Save PNG<small>A picture of the finished design</small></button>
+            <button id="svgBtn" class="ghost">Save SVG<small>For cutting machines and design apps</small></button>
           </div>
           <p class="muted small">Print at <b>100% / actual size</b>. Check the 1″ test square on page 1.</p>
         </div>
       </div>
     </div>
   </section>
+</div>
+
+<div id="help" class="sheet" hidden role="dialog" aria-modal="true" aria-labelledby="helpTitle">
+  <div class="sheet-card">
+    <header><h2 id="helpTitle">How to make a patch</h2><button id="helpClose" class="ghost small" aria-label="Close help">✕</button></header>
+    <ol class="howto">
+      <li><b>Shape</b><span>Pick how many colors (fabrics) and how detailed the pieces are. Remove the background if the photo has one.</span></li>
+      <li><b>Colors</b><span>Tap a piece on the design, then tap its color square to match your fabric. Use <i>Combine with…</i> to join two pieces into one.</span></li>
+      <li><b>Size</b><span>Set how big the finished patch is, and how thick the outline is.</span></li>
+      <li><b>Export</b><span>Print the templates at 100% size and cut one piece from each fabric.</span></li>
+    </ol>
+    <h3>Tapping the design</h3>
+    <p><b>🎨 Select piece</b> highlights a piece and jumps to its color. <b>✂️ Erase piece</b> deletes the piece you tap. <b>↶ Undo</b> brings the last one back.</p>
+    <h3>Words you’ll see</h3>
+    <dl>
+      <dt>Base layer</dt><dd>Piece 1, the bottom fabric everything else sits on.</dd>
+      <dt>Tuck-under allowance</dt><dd>Extra fabric added to lower pieces so they slide under the ones above, leaving no gaps.</dd>
+      <dt>Mirror</dt><dd>Flips templates so the design faces the right way after tracing onto fusible web.</dd>
+      <dt>Detail</dt><dd>Lower means fewer, bigger pieces that are easier to cut.</dd>
+    </dl>
+    <p class="muted small">Your work saves automatically. Photos are never saved, so finish shape and background changes before you leave a patch.</p>
+    <button id="helpDone" class="primary">Got it</button>
+  </div>
 </div>
 
 <div id="print"></div>
