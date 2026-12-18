@@ -1,0 +1,34 @@
+name: PII guard
+on:
+  push:
+  pull_request:
+permissions:
+  contents: read
+jobs:
+  pii:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0
+      - name: Commit emails must be noreply
+        run: |
+          ok='^([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com$|^noreply@github\.com$|^noreply@anthropic\.com$'
+          bad=$(git log --all --format='%ae%n%ce' | sort -u | grep -Ev "$ok" || true)
+          if [ -n "$bad" ]; then echo "::error::Commits use a non-noreply email. Rewrite them with a noreply address."; exit 1; fi
+          # Co-author trailers in messages too
+          bad=$(git log --all --format='%B' | grep -oE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' | sort -u | grep -Ev "$ok" || true)
+          if [ -n "$bad" ]; then echo "::error::A commit message contains a non-noreply email."; exit 1; fi
+      - name: No emails or phone numbers in files
+        run: |
+          ok='([0-9]+\+)?[A-Za-z0-9-]+@users\.noreply\.github\.com|noreply@github\.com|noreply@anthropic\.com'
+          hits=$(git grep -IonE '[A-Za-z0-9._%+-]+@[A-Za-z0-9.-]+\.[A-Za-z]{2,}' -- . ':!vendor/' | grep -Ev "$ok" || true)
+          phones=$(git grep -InE '(^|[^0-9])(\+?1[ .-]?)?\(?[0-9]{3}\)?[ .-][0-9]{3}[ .-][0-9]{4}([^0-9]|$)' -- . ':!vendor/' || true)
+          if [ -n "$hits$phones" ]; then echo "$hits"; echo "$phones"; echo "::error::Email address or phone number found in files."; exit 1; fi
+      - name: No location or camera metadata in images
+        run: |
+          sudo apt-get install -y -qq libimage-exiftool-perl >/dev/null
+          files=$(git ls-files '*.png' '*.jpg' '*.jpeg' '*.heic' '*.webp' '*.gif' '*.tif' '*.tiff')
+          [ -z "$files" ] && exit 0
+          meta=$(exiftool -q -q -s -GPS:all -Make -Model -SerialNumber -Artist -OwnerName -Creator $files || true)
+          if [ -n "$meta" ]; then echo "$meta"; echo "::error::Image metadata found. Strip it before committing."; exit 1; fi
