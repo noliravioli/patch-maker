@@ -7,7 +7,7 @@
   const esc = s => String(s).replace(/[&<>"]/g, c => ({ '&': '&amp;', '<': '&lt;', '>': '&gt;', '"': '&quot;' }[c]));
 
   const DEFAULTS = {
-    k: 6, detail: 3, widthIn: 5, lineMm: 1.2, style: 'light',
+    k: 6, detail: 3, widthIn: 2, lineMm: 1.2, style: 'light',
     allowance: 0.125, mirror: false, pieces: 0, merges: [], colors: {}, erased: []
   };
   const WORK_MAX = 640;
@@ -186,7 +186,7 @@
       const p = {
         id: 'p' + Date.now().toString(36) + Math.random().toString(36).slice(2, 6),
         name: 'Patch ' + n, created: Date.now(), updated: Date.now(),
-        src: blob, orig: null, thumb: '', settings: JSON.parse(JSON.stringify(DEFAULTS))
+        src: blob, orig: null, thumb: '', settings: JSON.parse(JSON.stringify(DEFAULTS)), fitLong: DEFAULTS.widthIn
       };
       openPatch(p, true);
     }
@@ -219,6 +219,12 @@
       return;
     }
     await compute(true);
+    // New patches start with their longest side at the default size (2″)
+    if (p.fitLong && S.B) {
+      const bb = S.B.bbox;
+      if (bb.h > bb.w) { set().widthIn = Math.round(p.fitLong * bb.w / bb.h * 100) / 100; render(); }
+      delete p.fitLong;
+    }
     if (fresh) { save(true); maybeFirstHelp(); }
   }
 
