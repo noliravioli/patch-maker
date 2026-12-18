@@ -73,67 +73,6 @@
     return out;
   }
 
-  // ---------- 2. k-means color reduction in Lab ----------
-  function quantize(px, w, h, k) {
-    const N = w * h;
-    const lab = new Float32Array(N * 3);
-    const fg = [];
-    for (let i = 0; i < N; i++) {
-      if (px[i * 4 + 3] < 128) continue;
-      const L = rgbToLab(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]);
-      lab[i * 3] = L[0]; lab[i * 3 + 1] = L[1]; lab[i * 3 + 2] = L[2];
-      fg.push(i);
-    }
-    const labels = new Int16Array(N).fill(-1);
-    if (!fg.length) return { labels, colors: [] };
-    const rand = rng(1234);
-    const S = Math.min(fg.length, 16000);
-    const sample = new Int32Array(S);
-    for (let s = 0; s < S; s++) sample[s] = fg[Math.floor(rand() * fg.length)];
-    k = Math.max(1, Math.min(k, S));
-    const d2 = (i, c) => {
-      const a = lab[i * 3] - c[0], b = lab[i * 3 + 1] - c[1], d = lab[i * 3 + 2] - c[2];
-      return a * a + b * b + d * d;
-    };
-    // k-means++ init
-    const centers = [];
-    const first = sample[Math.floor(rand() * S)];
-    centers.push([lab[first * 3], lab[first * 3 + 1], lab[first * 3 + 2]]);
-    const dist = new Float64Array(S).fill(Infinity);
-    while (centers.length < k) {
-      let sum = 0;
-      const c = centers[centers.length - 1];
-      for (let s = 0; s < S; s++) { const d = d2(sample[s], c); if (d < dist[s]) dist[s] = d; sum += dist[s]; }
-      let t = rand() * sum, pick = sample[S - 1];
-      for (let s = 0; s < S; s++) { t -= dist[s]; if (t <= 0) { pick = sample[s]; break; } }
-      centers.push([lab[pick * 3], lab[pick * 3 + 1], lab[pick * 3 + 2]]);
-    }
-    const nearest = i => {
-      let bd = Infinity, bi = 0;
-      for (let c = 0; c < centers.length; c++) { const d = d2(i, centers[c]); if (d < bd) { bd = d; bi = c; } }
-      return bi;
-    };
-    for (let it = 0; it < 14; it++) {
-      const acc = centers.map(() => [0, 0, 0, 0]);
-      for (let s = 0; s < S; s++) {
-        const i = sample[s], c = nearest(i), a = acc[c];
-        a[0] += lab[i * 3]; a[1] += lab[i * 3 + 1]; a[2] += lab[i * 3 + 2]; a[3]++;
-      }
-      centers.forEach((c, ci) => { const a = acc[ci]; if (a[3]) { c[0] = a[0] / a[3]; c[1] = a[1] / a[3]; c[2] = a[2] / a[3]; } });
-    }
-    // stable order: dark -> light
-    const order = centers.map((c, i) => i).sort((a, b) => centers[a][0] - centers[b][0]);
-    const remap = new Int16Array(k); order.forEach((ci, newI) => { remap[ci] = newI; });
-    const acc = order.map(() => [0, 0, 0, 0]);
-    for (const i of fg) {
-      const l = remap[nearest(i)];
-      labels[i] = l;
-      const a = acc[l]; a[0] += px[i * 4]; a[1] += px[i * 4 + 1]; a[2] += px[i * 4 + 2]; a[3]++;
-    }
-    const colors = acc.map(a => a[3] ? toHex(a[0] / a[3], a[1] / a[3], a[2] / a[3]) : '#888888');
-    return { labels, colors };
-  }
-
   // ---------- 3. cleanup ----------
   function modeFilter(lab, w, h, k) {
     const out = new Int16Array(lab);
@@ -207,6 +146,233 @@
       for (let p = 0; p < N; p++) { const c = comp[p]; if (small[c] && newLabel.has(c)) lab[p] = newLabel.get(c); }
     }
     return lab;
+  }
+
+  // ---------- 3b. object-first segmentation ----------
+  // Shapes first, colours second: (a) SLIC superpixels, (b) merge neighbours across weak
+  // edges (shading, glare, texture) while keeping strong edges (object outlines), then
+  // (c) give each whole region one colour and cluster those into the palette.
+  // Ideas from SLIC (Achanta et al. 2012), region-adjacency-graph merging (as in
+  // scikit-image's merge_hierarchical) and "Efficient Color Quantization Using
+  // Superpixels" (Sensors 2022). Written from scratch for this app.
+  const WL = 0.5; // lightness counts half as much as hue: lighting changes L far more than colour
+
+  function labImage(px, N) {
+    const lab = new Float32Array(N * 3), fg = new Uint8Array(N);
+    for (let i = 0; i < N; i++) {
+      if (px[i * 4 + 3] < 128) continue;
+      fg[i] = 1;
+      const L = rgbToLab(px[i * 4], px[i * 4 + 1], px[i * 4 + 2]);
+      lab[i * 3] = L[0]; lab[i * 3 + 1] = L[1]; lab[i * 3 + 2] = L[2];
+    }
+    return { lab, fg };
+  }
+  const dLab = (l1, a1, b1, l2, a2, b2) => Math.sqrt((WL * (l1 - l2)) ** 2 + (a1 - a2) ** 2 + (b1 - b2) ** 2);
+
+  function slic(lab, fg, w, h, nSP) {
+    const N = w * h;
+    let fgN = 0; for (let i = 0; i < N; i++) fgN += fg[i];
+    const S = Math.max(4, Math.round(Math.sqrt(fgN / nSP)));
+    const C = []; // [L,a,b,x,y]
+    for (let y = S >> 1; y < h; y += S) for (let x = S >> 1; x < w; x += S) {
+      const p = y * w + x; if (!fg[p]) continue;
+      C.push([lab[p * 3], lab[p * 3 + 1], lab[p * 3 + 2], x, y]);
+    }
+    const label = new Int32Array(N).fill(-1), dist = new Float32Array(N);
+    const m = 10, inv = (m / S) ** 2;
+    for (let it = 0; it < 8; it++) {
+      dist.fill(Infinity);
+      for (let c = 0; c < C.length; c++) {
+        const [cl, ca, cb, cx, cy] = C[c];
+        const x0 = Math.max(0, Math.floor(cx - S)), x1 = Math.min(w - 1, Math.ceil(cx + S));
+        const y0 = Math.max(0, Math.floor(cy - S)), y1 = Math.min(h - 1, Math.ceil(cy + S));
+        for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) {
+          const p = y * w + x; if (!fg[p]) continue;
+          const dl = lab[p * 3] - cl, da = lab[p * 3 + 1] - ca, db = lab[p * 3 + 2] - cb;
+          const d = dl * dl + da * da + db * db + ((x - cx) ** 2 + (y - cy) ** 2) * inv;
+          if (d < dist[p]) { dist[p] = d; label[p] = c; }
+        }
+      }
+      const acc = C.map(() => [0, 0, 0, 0, 0, 0]);
+      for (let p = 0; p < N; p++) {
+        const c = label[p]; if (c < 0) continue;
+        const a = acc[c]; a[0] += lab[p * 3]; a[1] += lab[p * 3 + 1]; a[2] += lab[p * 3 + 2]; a[3] += p % w; a[4] += (p / w) | 0; a[5]++;
+      }
+      acc.forEach((a, c) => { if (a[5]) C[c] = [a[0] / a[5], a[1] / a[5], a[2] / a[5], a[3] / a[5], a[4] / a[5]]; });
+    }
+    for (let p = 0; p < N; p++) if (fg[p] && label[p] < 0) label[p] = 0;
+    return { label, S };
+  }
+
+  // connected pieces of the superpixel map, tiny pieces folded into a neighbour
+  function regionsFrom(label, w, h, minPx) {
+    const { comp, list } = components(label, w, h);
+    const N = w * h, out = new Int32Array(N).fill(-1);
+    const keep = new Int32Array(list.length).fill(-1);
+    let n = 0;
+    for (const c of list) if (c.label >= 0 && c.area >= minPx) keep[c.id] = n++;
+    for (let p = 0; p < N; p++) if (label[p] >= 0) out[p] = keep[comp[p]];
+    // fold orphans by repeated neighbour fill
+    for (let pass = 0, left = 1; left && pass < 64; pass++) {
+      left = 0;
+      for (let p = 0; p < N; p++) {
+        if (label[p] < 0 || out[p] >= 0) continue;
+        const x = p % w;
+        const q = (x > 0 && out[p - 1] >= 0) ? p - 1 : (x < w - 1 && out[p + 1] >= 0) ? p + 1 :
+          (p >= w && out[p - w] >= 0) ? p - w : (p + w < N && out[p + w] >= 0) ? p + w : -1;
+        if (q >= 0) out[p] = out[q]; else left++;
+      }
+    }
+    for (let p = 0; p < N; p++) if (label[p] >= 0 && out[p] < 0) out[p] = n === 0 ? (n = 1, 0) : 0;
+    return { reg: out, n };
+  }
+
+  // tiny binary heap of [cost, a, b, verA, verB]
+  function Heap() { this.a = []; }
+  Heap.prototype.push = function (v) {
+    const a = this.a; a.push(v); let i = a.length - 1;
+    while (i) { const j = (i - 1) >> 1; if (a[j][0] <= a[i][0]) break; [a[i], a[j]] = [a[j], a[i]]; i = j; }
+  };
+  Heap.prototype.pop = function () {
+    const a = this.a, top = a[0], last = a.pop();
+    if (a.length) {
+      a[0] = last; let i = 0;
+      for (;;) {
+        const l = 2 * i + 1, r = l + 1; let s = i;
+        if (l < a.length && a[l][0] < a[s][0]) s = l;
+        if (r < a.length && a[r][0] < a[s][0]) s = r;
+        if (s === i) break; [a[i], a[s]] = [a[s], a[i]]; i = s;
+      }
+    }
+    return top;
+  };
+
+  // Merge neighbouring regions, cheapest first. Cost is high only where the colours
+  // differ AND the border between them is a sharp edge, so soft shading gradients and
+  // glare fold into the object they sit on while real outlines survive.
+  function mergeRegions(reg, n, lab, w, h, target, minArea, cut) {
+    const N = w * h;
+    const R = Array.from({ length: n }, () => ({ s: [0, 0, 0], n: 0, adj: new Map(), v: 0, alive: true }));
+    for (let p = 0; p < N; p++) {
+      const r = reg[p]; if (r < 0) continue;
+      const o = R[r]; o.s[0] += lab[p * 3]; o.s[1] += lab[p * 3 + 1]; o.s[2] += lab[p * 3 + 2]; o.n++;
+    }
+    // edge strength across each border, measured over a 4px span so blurry edges still count
+    const span = (p, q) => dLab(lab[p * 3], lab[p * 3 + 1], lab[p * 3 + 2], lab[q * 3], lab[q * 3 + 1], lab[q * 3 + 2]);
+    const addEdge = (a, b, g) => {
+      let e = R[a].adj.get(b);
+      if (!e) { e = { g: 0, c: 0 }; R[a].adj.set(b, e); R[b].adj.set(a, e); }
+      e.g += g; e.c++;
+    };
+    for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) {
+      const p = y * w + x, a = reg[p]; if (a < 0) continue;
+      if (x < w - 1) { const b = reg[p + 1]; if (b >= 0 && b !== a) addEdge(a, b, span(Math.max(y * w, p - 1), Math.min(y * w + w - 1, p + 2))); }
+      if (y < h - 1) { const b = reg[p + w]; if (b >= 0 && b !== a) addEdge(a, b, span(p >= w ? p - w : p, p + 2 * w < N ? p + 2 * w : p + w)); }
+    }
+    const cost = (a, b) => {
+      const A = R[a], B = R[b], e = A.adj.get(b);
+      const d = dLab(A.s[0] / A.n, A.s[1] / A.n, A.s[2] / A.n, B.s[0] / B.n, B.s[1] / B.n, B.s[2] / B.n);
+      const g = e.g / e.c;
+      const small = Math.min(1, Math.sqrt(Math.min(A.n, B.n) / minArea)); // crumbs merge first
+      return (d + 1) * Math.pow(g + 1, 1.5) * small; // edge sharpness weighs most
+    };
+    const heap = new Heap();
+    for (let a = 0; a < n; a++) R[a].adj.forEach((_, b) => { if (a < b) heap.push([cost(a, b), a, b, 0, 0]); });
+    const parent = Int32Array.from({ length: n }, (_, i) => i);
+    let alive = n;
+    while (heap.a.length) {
+      const [c, a, b, va, vb] = heap.pop();
+      const A = R[a], B = R[b];
+      if (!A.alive || !B.alive || A.v !== va || B.v !== vb) continue;
+      if (alive <= target && c > cut && Math.min(A.n, B.n) >= minArea) break;
+      // fold b into a
+      A.s[0] += B.s[0]; A.s[1] += B.s[1]; A.s[2] += B.s[2]; A.n += B.n;
+      B.alive = false; parent[b] = a; alive--;
+      A.adj.delete(b);
+      B.adj.forEach((e, t) => {
+        if (t === a) return;
+        const T = R[t]; T.adj.delete(b);
+        const ex = A.adj.get(t);
+        if (ex) { ex.g += e.g; ex.c += e.c; } else { A.adj.set(t, e); T.adj.set(a, e); }
+      });
+      A.v++;
+      A.adj.forEach((_, t) => heap.push([cost(a, t), a, t, A.v, R[t].v]));
+    }
+    const find = i => { while (parent[i] !== i) i = parent[i] = parent[parent[i]]; return i; };
+    const out = new Int32Array(N).fill(-1);
+    for (let p = 0; p < N; p++) if (reg[p] >= 0) out[p] = find(reg[p]);
+    return out;
+  }
+
+  // One colour per region: trimmed mean that skips the darkest shadows and brightest glare.
+  function regionColors(reg, px, lab, N) {
+    const byR = new Map();
+    for (let p = 0; p < N; p++) { const r = reg[p]; if (r < 0) continue; let a = byR.get(r); if (!a) byR.set(r, a = []); a.push(p); }
+    const out = [];
+    byR.forEach((ps, r) => {
+      const Ls = ps.map(p => lab[p * 3]).sort((a, b) => a - b);
+      const lo = Ls[Math.floor(Ls.length * 0.15)], hi = Ls[Math.min(Ls.length - 1, Math.floor(Ls.length * 0.85))];
+      const s = [0, 0, 0]; let c = 0;
+      for (const p of ps) { const L = lab[p * 3]; if (L < lo || L > hi) continue; s[0] += px[p * 4]; s[1] += px[p * 4 + 1]; s[2] += px[p * 4 + 2]; c++; }
+      if (!c) for (const p of ps) { s[0] += px[p * 4]; s[1] += px[p * 4 + 1]; s[2] += px[p * 4 + 2]; c++; }
+      const rgb = [s[0] / c, s[1] / c, s[2] / c];
+      out.push({ r, n: ps.length, rgb, lab: rgbToLab(Math.round(rgb[0]), Math.round(rgb[1]), Math.round(rgb[2])) });
+    });
+    return out;
+  }
+
+  // area-weighted k-means over region colours -> palette (dark -> light)
+  function paletteFromRegions(regs, k) {
+    k = Math.max(1, Math.min(k, regs.length));
+    const rand = rng(1234);
+    const d2 = (x, c) => (WL * (x[0] - c[0])) ** 2 + (x[1] - c[1]) ** 2 + (x[2] - c[2]) ** 2;
+    const centers = [regs.reduce((a, b) => (b.n > a.n ? b : a)).lab.slice()];
+    while (centers.length < k) {
+      const ds = regs.map(g => Math.min(...centers.map(c => d2(g.lab, c))) * g.n);
+      let t = rand() * ds.reduce((a, b) => a + b, 0), pick = regs[regs.length - 1];
+      for (let i = 0; i < regs.length; i++) { t -= ds[i]; if (t <= 0) { pick = regs[i]; break; } }
+      centers.push(pick.lab.slice());
+    }
+    const nearest = x => { let bd = Infinity, bi = 0; centers.forEach((c, i) => { const d = d2(x, c); if (d < bd) { bd = d; bi = i; } }); return bi; };
+    for (let it = 0; it < 20; it++) {
+      const acc = centers.map(() => [0, 0, 0, 0]);
+      for (const g of regs) { const a = acc[nearest(g.lab)]; a[0] += g.lab[0] * g.n; a[1] += g.lab[1] * g.n; a[2] += g.lab[2] * g.n; a[3] += g.n; }
+      acc.forEach((a, i) => { if (a[3]) centers[i] = [a[0] / a[3], a[1] / a[3], a[2] / a[3]]; });
+    }
+    // Lighting liberty: palette colours this close are the same material in light vs shade
+    // (glare on a dial, a shadowed strap), so fold them together.
+    const SAME = 6, wt = centers.map(() => 0);
+    regs.forEach(g => { wt[nearest(g.lab)] += g.n; });
+    for (;;) {
+      let bi = -1, bj = -1, bd = SAME * SAME;
+      for (let i = 0; i < centers.length; i++) for (let j = i + 1; j < centers.length; j++) {
+        const d = d2(centers[i], centers[j]); if (d < bd) { bd = d; bi = i; bj = j; }
+      }
+      if (bi < 0) break;
+      const t = wt[bi] + wt[bj] || 1;
+      centers[bi] = centers[bi].map((v, c) => (v * wt[bi] + centers[bj][c] * wt[bj]) / t);
+      wt[bi] = t; centers.splice(bj, 1); wt.splice(bj, 1);
+    }
+    const assign = regs.map(g => nearest(g.lab));
+    const used = [...new Set(assign)].sort((a, b) => centers[a][0] - centers[b][0]);
+    const remap = new Map(used.map((c, i) => [c, i]));
+    const acc = used.map(() => [0, 0, 0, 0]);
+    regs.forEach((g, i) => { const a = acc[remap.get(assign[i])]; a[0] += g.rgb[0] * g.n; a[1] += g.rgb[1] * g.n; a[2] += g.rgb[2] * g.n; a[3] += g.n; });
+    return { regionTo: new Map(regs.map((g, i) => [g.r, remap.get(assign[i])])), colors: acc.map(a => toHex(a[0] / a[3], a[1] / a[3], a[2] / a[3])) };
+  }
+
+  function segment(px, w, h, k, cfg) {
+    const N = w * h, { lab, fg } = labImage(px, N);
+    const labels = new Int16Array(N).fill(-1);
+    let fgN = 0; for (let i = 0; i < N; i++) fgN += fg[i];
+    if (!fgN) return { labels, colors: [] };
+    const sp = slic(lab, fg, w, h, cfg.sp);
+    const { reg, n } = regionsFrom(sp.label, w, h, Math.max(4, (sp.S * sp.S) >> 3));
+    const minArea = Math.max(8, fgN * cfg.min);
+    const merged = mergeRegions(reg, n, lab, w, h, Math.max(k + 2, cfg.objects), minArea, cfg.cut);
+    const { regionTo, colors } = paletteFromRegions(regionColors(merged, px, lab, N), k);
+    for (let p = 0; p < N; p++) if (merged[p] >= 0) labels[p] = regionTo.get(merged[p]);
+    return { labels, colors };
   }
 
   // ---------- 4. masks & vectorizing ----------
@@ -452,20 +618,21 @@
   const DETAIL = {
     // r: Kuwahara radius, min: smallest piece (share of patch area),
     // shape: label-smoothing sigma (px), line: outline-smoothing sigma (px)
-    1: { r: 5, min: 0.008, shape: 3.2, line: 2.2 }, 2: { r: 4, min: 0.004, shape: 2.6, line: 1.8 },
-    3: { r: 3, min: 0.002, shape: 2.0, line: 1.5 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1 },
-    5: { r: 1, min: 0.0004, shape: 1.0, line: 0.8 }
+    // sp: superpixels, objects: most shapes kept before colouring, cut: merge cost that counts as a real outline
+    1: { r: 5, min: 0.008, shape: 3.2, line: 2.2, sp: 300, objects: 8, cut: 400 }, 2: { r: 4, min: 0.004, shape: 2.6, line: 1.8, sp: 500, objects: 14, cut: 280 },
+    3: { r: 3, min: 0.002, shape: 2.0, line: 1.5, sp: 800, objects: 24, cut: 200 }, 4: { r: 2, min: 0.001, shape: 1.5, line: 1.1, sp: 1200, objects: 40, cut: 140 },
+    5: { r: 1, min: 0.0004, shape: 1.0, line: 0.8, sp: 1800, objects: 64, cut: 100 }
   };
 
   const SIMILAR_DE = 12; // Lab ΔE below which two block colours count as 'shading of one area'
 
-  // Stage A (slow): smoothing + color clustering. Cache by (k, detail).
+  // Stage A (slow): smoothing, object regions, then colours. Cache by (k, detail).
   function stageA(imageData, k, detail) {
     const { width: w, height: h, data } = imageData;
     const cfg = DETAIL[detail] || DETAIL[3];
     let px = kuwahara(data, w, h, cfg.r);
     if (cfg.r >= 3) px = kuwahara(px, w, h, Math.max(1, cfg.r - 1));
-    const q = quantize(px, w, h, k);
+    const q = segment(px, w, h, k, cfg);
     return { w, h, k: q.colors.length, labels: q.labels, baseColors: q.colors };
   }
 

@@ -12,7 +12,7 @@ Then open http://localhost:8000.
 
 ## Structure
 - `index.html`: screens (Home, Crop, Editor)
-- `js/pipeline.js`: image → regions → vector paths (Kuwahara smoothing, k-means in Lab, cleanup, d3-contour tracing, appliqué templates)
+- `js/pipeline.js`: image → regions → vector paths (Kuwahara smoothing, superpixels + region merging for object shapes, then colour palette, cleanup, d3-contour tracing, appliqué templates)
 - `js/app.js`: UI, IndexedDB saves, crop, editor, export (Print/PDF, PSD for Procreate, PNG, SVG)
 - `css/app.css`: styles + print layout
 - `sw.js`: offline cache (bump `VERSION` when files change)
